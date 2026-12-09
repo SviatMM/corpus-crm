@@ -8,6 +8,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 CustomerTier = Literal["standard", "vip"]
 CustomerSegment = Literal["new", "active", "vip", "at_risk"]
+LifecycleStage = Literal["lead", "prospect", "customer", "vip", "evangelist", "churned"]
+LeadSource = Literal[
+    "storefront", "pos", "instagram", "showroom", "referral", "b2b", "other"
+]
+PreferredChannel = Literal["email", "telegram", "phone", "in_app", "sms"]
 TicketCategory = Literal["order", "delivery", "sizing", "payment", "return", "other"]
 TicketPriority = Literal["low", "normal", "high", "urgent"]
 TicketStatus = Literal["open", "in_progress", "waiting_customer", "resolved", "closed"]
@@ -36,10 +41,16 @@ class OperatorLoginRequest(StrictBaseModel):
 
 
 class CustomerUpdateRequest(StrictBaseModel):
-    """Часткове оновлення тегів, сегменту або VIP-рівня клієнта оператором."""
+    """Часткове оновлення 3NF-тегів, сегменту, B2B-прив'язки або VIP клієнта."""
 
     tier: CustomerTier | None = None
     segment: CustomerSegment | None = None
+    lifecycle_stage: LifecycleStage | None = None
+    lead_source: LeadSource | None = None
+    preferred_channel: PreferredChannel | None = None
+    city: str | None = Field(default=None, max_length=120)
+    company_id: int | None = Field(default=None, gt=0)
+    owner_operator_id: int | None = Field(default=None, gt=0)
     tags: list[str] | None = Field(default=None, max_length=20)
 
     @field_validator("tags")

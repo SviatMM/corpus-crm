@@ -137,21 +137,37 @@ def _dispatch_vip_upgrade_webhook(
         return False
 
 
-def _format_customer_row(row: dict) -> dict:
-    """Відформатувати рядок crm_customers у чистий JSON-словник."""
+def _format_customer_row(
+    row: dict,
+    *,
+    tag_details: list[dict] | None = None,
+) -> dict:
+    """Відформатувати рядок crm_customers у чистий JSON-словник із 3NF-тегами."""
+    if tag_details:
+        tags_list = [t["slug"] for t in tag_details]
+    else:
+        tags_list = list(row["tags"] or [])
     return {
         "id": row["id"],
         "external_user_id": row["external_user_id"],
+        "company_id": row.get("company_id"),
+        "company_name": row.get("company_name"),
+        "owner_operator_id": row.get("owner_operator_id"),
         "email": row["email"],
         "full_name": row["full_name"],
         "phone": row["phone"],
+        "city": row.get("city") or "",
+        "lifecycle_stage": row.get("lifecycle_stage") or "lead",
+        "lead_source": row.get("lead_source") or "storefront",
+        "preferred_channel": row.get("preferred_channel") or "email",
         "tier": row["tier"],
         "segment": row["segment"],
         "orders_count": int(row["orders_count"]),
         "paid_orders_count": int(row["paid_orders_count"]),
         "lifetime_value": money_float(row["lifetime_value"]),
         "avg_order_value": money_float(row["avg_order_value"]),
-        "tags": list(row["tags"] or []),
+        "tags": tags_list,
+        "tag_details": tag_details or [],
         "last_order_at": (
             row["last_order_at"].isoformat() if row["last_order_at"] else None
         ),
@@ -251,12 +267,16 @@ def _log_communication_in_tx(
 def login_operator(email: str, password: str) -> dict:
     """Автентифікувати CRM-оператора та створити відкличну сесію в crm_sessions."""
     with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
-        # 1. Шукаємо активного оператора за email
+        # 1. Шукаємо активного оператора за email разом із 3NF правами crm_roles
         cur.execute(
             """
-            SELECT id, email, password_hash, full_name, role, is_active
-            FROM crm_operators
-            WHERE LOWER(email) = LOWER(%s)
+            SELECT o.id, o.email, o.password_hash, o.full_name, o.role,
+                   o.team_id, o.manager_operator_id, o.is_active,
+                   r.can_manage_pipelines, r.can_manage_deals,
+                   r.can_escalate_tasks, r.can_export_pii, r.is_admin
+            FROM crm_operators o
+            JOIN crm_roles r ON r.code = o.role
+            WHERE LOWER(o.email) = LOWER(%s)
             """,
             (email.strip().lower(),),
         )
@@ -280,6 +300,10 @@ def login_operator(email: str, password: str) -> dict:
             """,
             (op["id"], token_hash, expires_at),
         )
+        cur.execute(
+            "UPDATE crm_operators SET last_login_at = now() WHERE id = %s",
+            (op["id"],),
+        )
 
     return {
         "access_token": raw_token,
@@ -290,21 +314,34 @@ def login_operator(email: str, password: str) -> dict:
             "email": op["email"],
             "full_name": op["full_name"],
             "role": op["role"],
+            "team_id": op["team_id"],
+            "manager_operator_id": op["manager_operator_id"],
+            "permissions": {
+                "can_manage_pipelines": bool(op["can_manage_pipelines"]),
+                "can_manage_deals": bool(op["can_manage_deals"]),
+                "can_escalate_tasks": bool(op["can_escalate_tasks"]),
+                "can_export_pii": bool(op["can_export_pii"]),
+                "is_admin": bool(op["is_admin"]),
+            },
         },
     }
 
 
 def authenticate_operator_token(raw_token: str) -> dict:
     """Перевірити Bearer-токен оператора в crm_sessions і повернути його профіль."""
-    # 1. Обчислюємо SHA-256 хеш токена й перевіряємо активність сесії
+    # 1. Обчислюємо SHA-256 хеш токена й перевіряємо активність сесії та права ролі
     token_hash = hash_session_token(raw_token)
     with get_crm_connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
             SELECT s.id AS session_id, s.expires_at, s.revoked_at,
-                   o.id, o.email, o.full_name, o.role, o.is_active
+                   o.id, o.email, o.full_name, o.role, o.team_id,
+                   o.manager_operator_id, o.is_active,
+                   r.can_manage_pipelines, r.can_manage_deals,
+                   r.can_escalate_tasks, r.can_export_pii, r.is_admin
             FROM crm_sessions s
             JOIN crm_operators o ON o.id = s.operator_id
+            JOIN crm_roles r ON r.code = o.role
             WHERE s.token_hash = %s
             """,
             (token_hash,),
@@ -324,6 +361,15 @@ def authenticate_operator_token(raw_token: str) -> dict:
             "email": row["email"],
             "full_name": row["full_name"],
             "role": row["role"],
+            "team_id": row["team_id"],
+            "manager_operator_id": row["manager_operator_id"],
+            "permissions": {
+                "can_manage_pipelines": bool(row["can_manage_pipelines"]),
+                "can_manage_deals": bool(row["can_manage_deals"]),
+                "can_escalate_tasks": bool(row["can_escalate_tasks"]),
+                "can_export_pii": bool(row["can_export_pii"]),
+                "is_admin": bool(row["is_admin"]),
+            },
         }
 
 
@@ -747,7 +793,27 @@ def get_crm_overview() -> dict:
         cur.execute(
             """
             SELECT COUNT(*) AS communications_sent,
-                   (SELECT COUNT(*) FROM processed_events) AS processed_events_count
+                   (SELECT COUNT(*) FROM processed_events) AS processed_events_count,
+                   (
+                       SELECT COUNT(*) FROM crm_deals WHERE status = 'open'
+                   ) AS open_deals,
+                   (
+                       SELECT COALESCE(SUM(amount), 0) FROM crm_deals
+                       WHERE status = 'open'
+                   ) AS open_deals_amount,
+                   (SELECT COUNT(*) FROM crm_companies) AS companies_count,
+                   (
+                       SELECT COUNT(*) FROM crm_tasks
+                       WHERE status IN ('todo', 'in_progress', 'overdue')
+                   ) AS open_tasks,
+                   (
+                       SELECT COUNT(*) FROM crm_tasks
+                       WHERE status IN ('todo', 'in_progress', 'overdue')
+                         AND due_at < now()
+                   ) AS overdue_tasks,
+                   (
+                       SELECT COUNT(*) FROM crm_catalog_products
+                   ) AS catalog_products_count
             FROM crm_communications
             """
         )
@@ -763,6 +829,12 @@ def get_crm_overview() -> dict:
         "notified_back_in_stock": int(bis_kpi["notified_subscriptions"]),
         "communications_sent": int(comm_kpi["communications_sent"]),
         "processed_events_count": int(comm_kpi["processed_events_count"]),
+        "open_deals": int(comm_kpi["open_deals"]),
+        "open_deals_amount": money_float(comm_kpi["open_deals_amount"]),
+        "companies_count": int(comm_kpi["companies_count"]),
+        "open_tasks": int(comm_kpi["open_tasks"]),
+        "overdue_tasks": int(comm_kpi["overdue_tasks"]),
+        "catalog_products_count": int(comm_kpi["catalog_products_count"]),
         "vip_ltv_threshold": money_float(crm_settings.vip_ltv_threshold),
         "vip_orders_threshold": crm_settings.vip_orders_threshold,
         "store_public_url": crm_settings.store_public_url,
@@ -784,55 +856,129 @@ def list_customers(
     if clean_q:
         pattern = f"%{escape_ilike(clean_q)}%"
         conditions.append(
-            r"(email ILIKE %s ESCAPE '\' OR full_name ILIKE %s ESCAPE '\' "
-            r"OR COALESCE(phone, '') ILIKE %s ESCAPE '\')"
+            r"(c.email ILIKE %s ESCAPE '\' OR c.full_name ILIKE %s ESCAPE '\' "
+            r"OR COALESCE(c.phone, '') ILIKE %s ESCAPE '\')"
         )
         params.extend([pattern, pattern, pattern])
 
     if tier in ("standard", "vip"):
-        conditions.append("tier = %s")
+        conditions.append("c.tier = %s")
         params.append(tier)
 
     if segment in ("new", "active", "vip", "at_risk"):
-        conditions.append("segment = %s")
+        conditions.append("c.segment = %s")
         params.append(segment)
 
     params.append(limit)
     where_sql = " AND ".join(conditions)
 
     with get_crm_connection() as conn, conn.cursor() as cur:
+        from commerce_service import fetch_customer_tags_map
+
         cur.execute(
             f"""
-            SELECT id, external_user_id, email, full_name, phone, tier, segment,
-                   orders_count, paid_orders_count, lifetime_value, avg_order_value,
-                   tags, last_order_at, vip_promoted_at, updated_at
-            FROM crm_customers
+            SELECT c.id, c.external_user_id, c.company_id,
+                   comp.name AS company_name, c.owner_operator_id,
+                   c.email, c.full_name, c.phone, c.city,
+                   c.lifecycle_stage, c.lead_source, c.preferred_channel,
+                   c.tier, c.segment, c.orders_count, c.paid_orders_count,
+                   c.lifetime_value, c.avg_order_value, c.tags,
+                   c.last_order_at, c.vip_promoted_at, c.updated_at
+            FROM crm_customers c
+            LEFT JOIN crm_companies comp ON comp.id = c.company_id
             WHERE {where_sql}
-            ORDER BY lifetime_value DESC, id DESC
+            ORDER BY c.lifetime_value DESC, c.id DESC
             LIMIT %s
             """,
             params,
         )
-        return [_format_customer_row(row) for row in cur.fetchall()]
+        rows = cur.fetchall()
+        tags_map = fetch_customer_tags_map(cur, [int(r["id"]) for r in rows])
+        return [
+            _format_customer_row(row, tag_details=tags_map.get(int(row["id"])))
+            for row in rows
+        ]
 
 
 def get_customer_360(customer_id: int) -> dict:
-    """Повернути повну 360°-картку клієнта: метрики, нотатки, тікети, комунікації."""
+    """Повернути повну 360°-картку клієнта: метрики, теги, угоди, нотатки, тікети."""
+    from commerce_service import fetch_customer_tags_map
+
     with get_crm_connection() as conn, conn.cursor() as cur:
-        # 1. Завантажуємо профіль клієнта
+        # 1. Завантажуємо профіль клієнта та його 3NF-теги
         cur.execute(
             """
-            SELECT id, external_user_id, email, full_name, phone, tier, segment,
-                   orders_count, paid_orders_count, lifetime_value, avg_order_value,
-                   tags, last_order_at, vip_promoted_at, updated_at
-            FROM crm_customers
-            WHERE id = %s
+            SELECT c.id, c.external_user_id, c.company_id,
+                   comp.name AS company_name, c.owner_operator_id,
+                   c.email, c.full_name, c.phone, c.city,
+                   c.lifecycle_stage, c.lead_source, c.preferred_channel,
+                   c.tier, c.segment, c.orders_count, c.paid_orders_count,
+                   c.lifetime_value, c.avg_order_value, c.tags,
+                   c.last_order_at, c.vip_promoted_at, c.updated_at
+            FROM crm_customers c
+            LEFT JOIN crm_companies comp ON comp.id = c.company_id
+            WHERE c.id = %s
             """,
             (customer_id,),
         )
         cust = cur.fetchone()
         if cust is None:
             raise CrmError("Клієнта CRM не знайдено", 404)
+        tag_details = fetch_customer_tags_map(cur, [customer_id]).get(customer_id, [])
+
+        # 2. Завантажуємо угоди клієнта та 360° Timeline активностей
+        cur.execute(
+            """
+            SELECT d.id, d.title, d.amount, d.currency, d.priority, d.status,
+                   p.name AS pipeline_name, s.name AS stage_name, d.updated_at
+            FROM crm_deals d
+            JOIN crm_pipelines p ON p.id = d.pipeline_id
+            JOIN crm_pipeline_stages s ON s.id = d.stage_id
+            WHERE d.customer_id = %s
+            ORDER BY d.updated_at DESC
+            LIMIT 20
+            """,
+            (customer_id,),
+        )
+        deals = [
+            {
+                "id": r["id"],
+                "title": r["title"],
+                "amount": money_float(r["amount"]),
+                "currency": r["currency"],
+                "priority": r["priority"],
+                "status": r["status"],
+                "pipeline_name": r["pipeline_name"],
+                "stage_name": r["stage_name"],
+                "updated_at": r["updated_at"].isoformat(),
+            }
+            for r in cur.fetchall()
+        ]
+
+        cur.execute(
+            """
+            SELECT a.id, a.activity_type, a.direction, a.subject, a.details,
+                   a.occurred_at, COALESCE(o.full_name, 'Система') AS operator_name
+            FROM crm_activities a
+            LEFT JOIN crm_operators o ON o.id = a.operator_id
+            WHERE a.customer_id = %s
+            ORDER BY a.occurred_at DESC, a.id DESC
+            LIMIT 30
+            """,
+            (customer_id,),
+        )
+        activities = [
+            {
+                "id": r["id"],
+                "activity_type": r["activity_type"],
+                "direction": r["direction"],
+                "subject": r["subject"],
+                "details": r["details"],
+                "operator_name": r["operator_name"],
+                "occurred_at": r["occurred_at"].isoformat(),
+            }
+            for r in cur.fetchall()
+        ]
 
         # 2. Завантажуємо нотатки, тікети, підписки Back-in-Stock та комунікації
         cur.execute(
@@ -941,7 +1087,9 @@ def get_customer_360(customer_id: int) -> dict:
         ]
 
     return {
-        "customer": _format_customer_row(cust),
+        "customer": _format_customer_row(cust, tag_details=tag_details),
+        "deals": deals,
+        "activities": activities,
         "notes": notes,
         "tickets": tickets,
         "subscriptions": subscriptions,
@@ -949,14 +1097,23 @@ def get_customer_360(customer_id: int) -> dict:
     }
 
 
-def update_customer(customer_id: int, req: CustomerUpdateRequest) -> dict:
-    """Оновити теги, сегмент або VIP-рівень клієнта з вебхуком при підвищенні."""
+def update_customer(
+    customer_id: int,
+    req: CustomerUpdateRequest,
+    *,
+    operator_id: int | None = None,
+) -> dict:
+    """Оновити 3NF-теги, сегмент, B2B-реквізити або VIP-рівень клієнта."""
+    from commerce_service import fetch_customer_tags_map, sync_customer_tags_in_tx
+
     vip_target: dict | None = None
     with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
         cur.execute(
             """
-            SELECT id, external_user_id, email, full_name, phone, tier, segment,
-                   orders_count, paid_orders_count, lifetime_value, avg_order_value,
+            SELECT id, external_user_id, company_id, owner_operator_id,
+                   email, full_name, phone, city, lifecycle_stage, lead_source,
+                   preferred_channel, tier, segment, orders_count,
+                   paid_orders_count, lifetime_value, avg_order_value,
                    tags, last_order_at, vip_promoted_at, updated_at
             FROM crm_customers
             WHERE id = %s
@@ -972,35 +1129,81 @@ def update_customer(customer_id: int, req: CustomerUpdateRequest) -> dict:
         new_segment = req.segment if req.segment is not None else cust["segment"]
         if new_tier == "vip" and req.segment is None:
             new_segment = "vip"
-        new_tags = req.tags if req.tags is not None else list(cust["tags"] or [])
+        new_lifecycle = (
+            req.lifecycle_stage
+            if req.lifecycle_stage is not None
+            else ("vip" if new_tier == "vip" else cust["lifecycle_stage"])
+        )
         just_promoted = cust["tier"] != "vip" and new_tier == "vip"
         vip_promoted_at = (
             datetime.now(UTC) if just_promoted else cust["vip_promoted_at"]
         )
 
+        # 1. Якщо передано теги — синхронізуємо 3NF crm_tags + crm_customer_tags
+        if req.tags is not None:
+            synced_slugs = sync_customer_tags_in_tx(
+                cur,
+                customer_id=customer_id,
+                raw_tags=req.tags,
+                operator_id=operator_id,
+            )
+            compat_tags = synced_slugs
+        else:
+            compat_tags = list(cust["tags"] or [])
+
+        # 2. Оновлюємо основний рядок клієнта
         cur.execute(
             """
             UPDATE crm_customers
             SET tier = %s,
                 segment = %s,
+                lifecycle_stage = %s,
+                lead_source = %s,
+                preferred_channel = %s,
+                city = %s,
+                company_id = %s,
+                owner_operator_id = %s,
                 tags = %s::jsonb,
                 vip_promoted_at = %s,
                 updated_at = now()
             WHERE id = %s
-            RETURNING id, external_user_id, email, full_name, phone, tier, segment,
-                      orders_count, paid_orders_count, lifetime_value, avg_order_value,
-                      tags, last_order_at, vip_promoted_at, updated_at
+            RETURNING id, external_user_id, company_id, owner_operator_id,
+                      email, full_name, phone, city, lifecycle_stage,
+                      lead_source, preferred_channel, tier, segment,
+                      orders_count, paid_orders_count, lifetime_value,
+                      avg_order_value, tags, last_order_at,
+                      vip_promoted_at, updated_at
             """,
             (
                 new_tier,
                 new_segment,
-                json.dumps(new_tags, ensure_ascii=False),
+                new_lifecycle,
+                (
+                    req.lead_source
+                    if req.lead_source is not None
+                    else cust["lead_source"]
+                ),
+                (
+                    req.preferred_channel
+                    if req.preferred_channel is not None
+                    else cust["preferred_channel"]
+                ),
+                req.city.strip() if req.city is not None else cust["city"],
+                req.company_id if req.company_id is not None else cust["company_id"],
+                (
+                    req.owner_operator_id
+                    if req.owner_operator_id is not None
+                    else cust["owner_operator_id"]
+                ),
+                json.dumps(compat_tags, ensure_ascii=False),
                 vip_promoted_at,
                 customer_id,
             ),
         )
         updated = cur.fetchone()
-        if just_promoted:
+        tag_details = fetch_customer_tags_map(cur, [customer_id]).get(customer_id, [])
+
+        if just_promoted and updated["external_user_id"] is not None:
             vip_target = {
                 "external_user_id": updated["external_user_id"],
                 "email": updated["email"],
@@ -1012,7 +1215,7 @@ def update_customer(customer_id: int, req: CustomerUpdateRequest) -> dict:
         _dispatch_vip_upgrade_webhook(**vip_target) if vip_target else False
     )
     return {
-        "customer": _format_customer_row(updated),
+        "customer": _format_customer_row(updated, tag_details=tag_details),
         "vip_webhook_delivered": vip_webhook_delivered,
     }
 

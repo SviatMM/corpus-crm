@@ -1,0 +1,318 @@
+"""FastAPI-роутер CORPUS CRM v0.3.0: воронки, угоди, B2B, задачі, PIM RO, meta."""
+
+from typing import Annotated
+
+from fastapi import APIRouter, Path, Query
+
+import commerce_service
+from auth_deps import CurrentOperator, ServiceAuth
+from commerce_schemas import (
+    ActivityCreateRequest,
+    CatalogSyncRequest,
+    CompanyCreateRequest,
+    CompanyUpdateRequest,
+    CustomerCreateRequest,
+    DealCreateRequest,
+    DealItemCreateRequest,
+    DealMoveStageRequest,
+    DealUpdateRequest,
+    PipelineCreateRequest,
+    TagCreateRequest,
+    TaskCreateRequest,
+    TaskUpdateRequest,
+    TemplateCreateRequest,
+    TemplateUpdateRequest,
+)
+
+router = APIRouter()
+
+
+# --- 1. ВОРОНКИ Й ЕТАПИ ---
+
+
+@router.get("/api/v1/crm/pipelines", tags=["pipelines"])
+def list_pipelines_route(_operator: CurrentOperator) -> dict:
+    """Повернути активні кастомні воронки продажів із етапами та сумами."""
+    return {"pipelines": commerce_service.list_pipelines()}
+
+
+@router.post("/api/v1/crm/pipelines", status_code=201, tags=["pipelines"])
+def create_pipeline_route(
+    body: PipelineCreateRequest,
+    operator: CurrentOperator,
+) -> dict:
+    """Створити нову кастомну воронку продажів (право can_manage_pipelines)."""
+    return commerce_service.create_pipeline(operator, body)
+
+
+# --- 2. УГОДИ, ПОЗИЦІЇ Й ПЕРЕХОДИ ЕТАПІВ ---
+
+
+@router.get("/api/v1/crm/deals", tags=["deals"])
+def list_deals_route(
+    _operator: CurrentOperator,
+    pipeline_id: Annotated[int | None, Query(gt=0)] = None,
+    pipeline_code: Annotated[str | None, Query(max_length=40)] = None,
+    stage_id: Annotated[int | None, Query(gt=0)] = None,
+    status: str | None = None,
+    customer_id: Annotated[int | None, Query(gt=0)] = None,
+    company_id: Annotated[int | None, Query(gt=0)] = None,
+) -> dict:
+    """Повернути перелік комерційних угод із фільтрацією по воронці й статусу."""
+    return {
+        "deals": commerce_service.list_deals(
+            pipeline_id=pipeline_id,
+            pipeline_code=pipeline_code,
+            stage_id=stage_id,
+            status=status,
+            customer_id=customer_id,
+            company_id=company_id,
+        )
+    }
+
+
+@router.post("/api/v1/crm/deals", status_code=201, tags=["deals"])
+def create_deal_route(
+    body: DealCreateRequest,
+    operator: CurrentOperator,
+) -> dict:
+    """Створити нову комерційну угоду в обраній воронці."""
+    return commerce_service.create_deal(operator, body)
+
+
+@router.get("/api/v1/crm/deals/{deal_id}", tags=["deals"])
+def get_deal_detail_route(
+    deal_id: Annotated[int, Path(gt=0)],
+    _operator: CurrentOperator,
+) -> dict:
+    """Повернути повну картку угоди з SKU-позиціями та історією етапів."""
+    return commerce_service.get_deal_detail(deal_id)
+
+
+@router.patch("/api/v1/crm/deals/{deal_id}", tags=["deals"])
+def update_deal_route(
+    deal_id: Annotated[int, Path(gt=0)],
+    body: DealUpdateRequest,
+    operator: CurrentOperator,
+) -> dict:
+    """Оновити реквізити комерційної угоди."""
+    return commerce_service.update_deal(deal_id, operator, body)
+
+
+@router.patch("/api/v1/crm/deals/{deal_id}/stage", tags=["deals"])
+def move_deal_stage_route(
+    deal_id: Annotated[int, Path(gt=0)],
+    body: DealMoveStageRequest,
+    operator: CurrentOperator,
+) -> dict:
+    """Перемістити угоду на інший етап із аудитом та виконанням авто-дій."""
+    return commerce_service.move_deal_stage(deal_id, operator, body)
+
+
+@router.post("/api/v1/crm/deals/{deal_id}/items", status_code=201, tags=["deals"])
+def add_deal_item_route(
+    deal_id: Annotated[int, Path(gt=0)],
+    body: DealItemCreateRequest,
+    operator: CurrentOperator,
+) -> dict:
+    """Додати SKU-позицію в угоду з автоматичним перерахунком суми."""
+    return commerce_service.add_deal_item(deal_id, operator, body)
+
+
+@router.delete("/api/v1/crm/deals/{deal_id}/items/{item_id}", tags=["deals"])
+def delete_deal_item_route(
+    deal_id: Annotated[int, Path(gt=0)],
+    item_id: Annotated[int, Path(gt=0)],
+    operator: CurrentOperator,
+) -> dict:
+    """Видалити позицію з угоди та перерахувати її загальну суму."""
+    return commerce_service.delete_deal_item(deal_id, item_id, operator)
+
+
+# --- 3. B2B-КОМПАНІЇ ТА ХОЛОДНІ КОНТАКТИ ---
+
+
+@router.get("/api/v1/crm/companies", tags=["companies"])
+def list_companies_route(
+    _operator: CurrentOperator,
+    q: Annotated[str, Query(max_length=120)] = "",
+    company_type: str | None = None,
+    status: str | None = None,
+) -> dict:
+    """Повернути список B2B-компаній (шоуруми, концепт-стори, партнери)."""
+    return {
+        "companies": commerce_service.list_companies(
+            q=q, company_type=company_type, status=status
+        )
+    }
+
+
+@router.post("/api/v1/crm/companies", status_code=201, tags=["companies"])
+def create_company_route(
+    body: CompanyCreateRequest,
+    operator: CurrentOperator,
+) -> dict:
+    """Створити нову B2B-компанію в crm_companies."""
+    return commerce_service.create_company(operator, body)
+
+
+@router.patch("/api/v1/crm/companies/{company_id}", tags=["companies"])
+def update_company_route(
+    company_id: Annotated[int, Path(gt=0)],
+    body: CompanyUpdateRequest,
+    operator: CurrentOperator,
+) -> dict:
+    """Оновити реквізити або статус B2B-компанії."""
+    return commerce_service.update_company(company_id, operator, body)
+
+
+@router.post("/api/v1/crm/customers", status_code=201, tags=["crm"])
+def create_cold_customer_route(
+    body: CustomerCreateRequest,
+    operator: CurrentOperator,
+) -> dict:
+    """Створити холодного B2B-ліда або контакт у crm_customers без store_db ID."""
+    return commerce_service.create_cold_customer(operator, body)
+
+
+# --- 4. ЗАДАЧІ, ЕСКАЛАЦІЯ SLA ТА 360° АКТИВНОСТІ ---
+
+
+@router.get("/api/v1/crm/tasks", tags=["tasks"])
+def list_tasks_route(
+    _operator: CurrentOperator,
+    status: str | None = None,
+    priority: str | None = None,
+    assigned_operator_id: Annotated[int | None, Query(gt=0)] = None,
+    only_overdue: bool = False,
+) -> dict:
+    """Повернути чергу задач операторів із фільтрацією за статусом і SLA."""
+    return {
+        "tasks": commerce_service.list_tasks(
+            status=status,
+            priority=priority,
+            assigned_operator_id=assigned_operator_id,
+            only_overdue=only_overdue,
+        )
+    }
+
+
+@router.post("/api/v1/crm/tasks", status_code=201, tags=["tasks"])
+def create_task_route(
+    body: TaskCreateRequest,
+    operator: CurrentOperator,
+) -> dict:
+    """Створити нову задачу оператора з дедлайном і ескалацією."""
+    return commerce_service.create_task(operator, body)
+
+
+@router.post("/api/v1/crm/tasks/escalate-overdue", tags=["tasks"])
+def escalate_overdue_tasks_route(operator: CurrentOperator) -> dict:
+    """Ескалувати всі прострочені задачі (право can_escalate_tasks)."""
+    return commerce_service.escalate_overdue_tasks(operator)
+
+
+@router.patch("/api/v1/crm/tasks/{task_id}", tags=["tasks"])
+def update_task_route(
+    task_id: Annotated[int, Path(gt=0)],
+    body: TaskUpdateRequest,
+    operator: CurrentOperator,
+) -> dict:
+    """Оновити статус, пріоритет, дедлайн або виконавця задачі."""
+    return commerce_service.update_task(task_id, operator, body)
+
+
+@router.get("/api/v1/crm/customers/{customer_id}/activities", tags=["activities"])
+def list_customer_activities_route(
+    customer_id: Annotated[int, Path(gt=0)],
+    _operator: CurrentOperator,
+) -> dict:
+    """Повернути хронологічний 360° Timeline активностей клієнта."""
+    return {"activities": commerce_service.list_customer_activities(customer_id)}
+
+
+@router.post(
+    "/api/v1/crm/customers/{customer_id}/activities",
+    status_code=201,
+    tags=["activities"],
+)
+def create_customer_activity_route(
+    customer_id: Annotated[int, Path(gt=0)],
+    body: ActivityCreateRequest,
+    operator: CurrentOperator,
+) -> dict:
+    """Додати дзвінок, примірку або зустріч у 360° Timeline клієнта."""
+    return commerce_service.create_customer_activity(customer_id, operator, body)
+
+
+# --- 5. READ-ONLY ПРОЄКЦІЯ КАТАЛОГУ PIM ---
+
+
+@router.get("/api/v1/crm/catalog", tags=["catalog"])
+def list_catalog_route(
+    _operator: CurrentOperator,
+    q: Annotated[str, Query(max_length=120)] = "",
+    collection_code: Annotated[str | None, Query(max_length=40)] = None,
+    status: str | None = None,
+) -> dict:
+    """Повернути Read-Only проєкцію каталогу PIM із вкладеними SKU."""
+    return {
+        "products": commerce_service.list_catalog_products(
+            q=q, collection_code=collection_code, status=status
+        )
+    }
+
+
+@router.post("/api/v1/sync/catalog", tags=["service-to-service"])
+def sync_catalog_route(
+    body: CatalogSyncRequest,
+    _auth: ServiceAuth,
+) -> dict:
+    """Прийняти Read-Only знімок каталогу PIM із corpus-store (X-Corpus-Crm-Key)."""
+    return commerce_service.sync_catalog_snapshot(body)
+
+
+# --- 6. ДОВІДНИКИ CRM: META, 3NF ТЕГИ ТА ШАБЛОНИ ---
+
+
+@router.get("/api/v1/crm/meta", tags=["meta"])
+def get_meta_route(_operator: CurrentOperator) -> dict:
+    """Повернути команди, 3NF ролі, операторів, 3NF теги й шаблони листів."""
+    return commerce_service.get_crm_meta()
+
+
+@router.post("/api/v1/crm/tags", status_code=201, tags=["meta"])
+def create_tag_route(
+    body: TagCreateRequest,
+    operator: CurrentOperator,
+) -> dict:
+    """Створити новий 3NF-тег у довіднику crm_tags."""
+    return commerce_service.create_tag(operator, body)
+
+
+@router.delete("/api/v1/crm/tags/{tag_id}", tags=["meta"])
+def delete_tag_route(
+    tag_id: Annotated[int, Path(gt=0)],
+    operator: CurrentOperator,
+) -> dict:
+    """Видалити 3NF-тег із crm_tags."""
+    return commerce_service.delete_tag(tag_id, operator)
+
+
+@router.post("/api/v1/crm/templates", status_code=201, tags=["meta"])
+def create_template_route(
+    body: TemplateCreateRequest,
+    operator: CurrentOperator,
+) -> dict:
+    """Створити шаблон повідомлення у crm_message_templates."""
+    return commerce_service.create_template(operator, body)
+
+
+@router.patch("/api/v1/crm/templates/{template_id}", tags=["meta"])
+def update_template_route(
+    template_id: Annotated[int, Path(gt=0)],
+    body: TemplateUpdateRequest,
+    operator: CurrentOperator,
+) -> dict:
+    """Оновити шаблон повідомлення у crm_message_templates."""
+    return commerce_service.update_template(template_id, operator, body)

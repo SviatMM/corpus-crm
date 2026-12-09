@@ -7,15 +7,17 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, Header, Query, Request
+from fastapi import FastAPI, Header, Query, Request
 from fastapi import Path as FastApiPath
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 import service
+from auth_deps import CurrentOperator, ServiceAuth
+from commerce_router import router as commerce_router
 from config import crm_settings
-from crypto import verify_service_key, verify_timestamped_signature
+from crypto import verify_timestamped_signature
 from db import check_crm_db_connection, init_crm_db
 from schemas import (
     BackfillSyncRequest,
@@ -71,8 +73,8 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="CORPUS CRM · Independent Customer 360 & Support Microservice",
-    version="0.2.0",
+    title="CORPUS CRM · Independent Customer 360, Support & Pipelines Microservice",
+    version="0.3.0",
     lifespan=lifespan,
 )
 
@@ -109,30 +111,7 @@ async def handle_crm_error(_request: Request, exc: service.CrmError) -> JSONResp
 
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
-
-
-def require_service_key(
-    x_corpus_crm_key: str = Header(default="", alias="X-Corpus-Crm-Key"),
-) -> None:
-    """Перевірити service-to-service API-ключ магазину в constant-time."""
-    if not verify_service_key(x_corpus_crm_key, crm_settings.service_api_key):
-        raise service.CrmError("Невірний або відсутній X-Corpus-Crm-Key", 401)
-
-
-def get_current_operator(
-    authorization: str | None = Header(default=None),
-) -> dict:
-    """Перевірити Bearer-токен сесії оператора CORPUS CRM."""
-    if not authorization or not authorization.startswith("Bearer "):
-        raise service.CrmError("Потрібна авторизація оператора CORPUS CRM", 401)
-    token = authorization.removeprefix("Bearer ").strip()
-    if not token:
-        raise service.CrmError("Порожній токен авторизації", 401)
-    return service.authenticate_operator_token(token)
-
-
-CurrentOperator = Annotated[dict, Depends(get_current_operator)]
-ServiceAuth = Annotated[None, Depends(require_service_key)]
+app.include_router(commerce_router)
 
 
 @app.get("/api/v1/health", tags=["system"])
@@ -316,10 +295,10 @@ def crm_customer_360_route(
 def crm_customer_update_route(
     customer_id: Annotated[int, FastApiPath(gt=0)],
     body: CustomerUpdateRequest,
-    _operator: CurrentOperator,
+    operator: CurrentOperator,
 ) -> dict:
-    """Оновити теги, сегмент або VIP-рівень клієнта."""
-    return service.update_customer(customer_id, body)
+    """Оновити 3NF-теги, сегмент, B2B-прив'язку або VIP-рівень клієнта."""
+    return service.update_customer(customer_id, body, operator_id=operator["id"])
 
 
 @app.post("/api/v1/crm/customers/{customer_id}/notes", status_code=201, tags=["crm"])
