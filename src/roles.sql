@@ -1,0 +1,31 @@
+-- PostgreSQL 18 Ролі найменших привілеїв для незалежної БД crm_db
+-- Застосунок CORPUS CRM працює під crm_app (NOSUPERUSER, лише DML).
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'crm_app') THEN
+        CREATE ROLE crm_app LOGIN PASSWORD 'crm_app_dev_pass'
+            NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+    END IF;
+
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'crm_readonly') THEN
+        CREATE ROLE crm_readonly LOGIN PASSWORD 'crm_ro_dev_pass'
+            NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+    END IF;
+END
+$$;
+
+GRANT CONNECT ON DATABASE crm_db TO crm_app;
+GRANT USAGE ON SCHEMA public TO crm_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO crm_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO crm_app;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO crm_app;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+    GRANT USAGE, SELECT ON SEQUENCES TO crm_app;
+
+GRANT CONNECT ON DATABASE crm_db TO crm_readonly;
+GRANT USAGE ON SCHEMA public TO crm_readonly;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO crm_readonly;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+    GRANT SELECT ON TABLES TO crm_readonly;

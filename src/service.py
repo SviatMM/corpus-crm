@@ -1,0 +1,1675 @@
+"""Бізнес-логіка CORPUS CRM: 360° LTV/VIP, Outbox-події, Back-in-Stock і тікети."""
+
+import json
+import logging
+import time
+import urllib.error
+import urllib.request
+import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
+
+from config import crm_settings
+from crypto import (
+    generate_session_token,
+    hash_session_token,
+    sign_timestamped_payload,
+    verify_password,
+)
+from db import escape_ilike, get_crm_connection, money_float
+from schemas import (
+    BackfillSyncRequest,
+    CustomerNoteCreateRequest,
+    CustomerUpdateRequest,
+    InternalBackInStockRequest,
+    InternalTicketCreateRequest,
+    InternalTicketReplyRequest,
+    TicketUpdateRequest,
+)
+
+logger = logging.getLogger("corpus_crm.service")
+_TWO_DP = Decimal("0.01")
+
+
+class CrmError(Exception):
+    """Доменний виняток CORPUS CRM із HTTP-статусом для API-шару."""
+
+    def __init__(self, message: str, status_code: int = 400):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+def compute_customer_metrics(
+    lifetime_value: Decimal,
+    paid_orders_count: int,
+    *,
+    current_tier: str = "standard",
+    vip_ltv_threshold: Decimal | None = None,
+    vip_orders_threshold: int | None = None,
+) -> tuple[Decimal, str, str, bool]:
+    """Порахувати AOV, сегмент і статус VIP строго в Decimal (чиста функція)."""
+    # 1. Нормалізуємо LTV і пороги лояльності в Decimal
+    ltv = Decimal(str(lifetime_value)).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+    if ltv < Decimal("0.00"):
+        ltv = Decimal("0.00")
+    ltv_limit = (
+        crm_settings.vip_ltv_threshold
+        if vip_ltv_threshold is None
+        else Decimal(str(vip_ltv_threshold)).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+    )
+    orders_limit = (
+        crm_settings.vip_orders_threshold
+        if vip_orders_threshold is None
+        else vip_orders_threshold
+    )
+
+    # 2. Обчислюємо середній чек AOV для оплачених замовлень
+    if paid_orders_count > 0:
+        aov = (ltv / Decimal(paid_orders_count)).quantize(
+            _TWO_DP, rounding=ROUND_HALF_UP
+        )
+    else:
+        aov = Decimal("0.00")
+
+    # 3. Визначаємо чи заслуговує клієнт на VIP-рівень і його сегмент
+    qualifies_vip = (
+        current_tier == "vip" or ltv >= ltv_limit or paid_orders_count >= orders_limit
+    )
+    new_tier = "vip" if qualifies_vip else "standard"
+    just_promoted = current_tier != "vip" and new_tier == "vip"
+
+    if new_tier == "vip":
+        segment = "vip"
+    elif paid_orders_count >= 1:
+        segment = "active"
+    else:
+        segment = "new"
+
+    return aov, new_tier, segment, just_promoted
+
+
+def _dispatch_vip_upgrade_webhook(
+    *,
+    external_user_id: int,
+    email: str,
+    lifetime_value: Decimal,
+    paid_orders_count: int,
+) -> bool:
+    """Надіслати підписаний Timestamp-HMAC вебхук авто-VIP назад у CORPUS TERRAE."""
+    # 1. Формуємо тіло вебхуку й Timestamp-bound HMAC-SHA256 підпис
+    payload = {
+        "event_id": str(uuid.uuid4()),
+        "event_type": "customer.vip_upgraded",
+        "external_user_id": external_user_id,
+        "email": email,
+        "tier": "vip",
+        "lifetime_value": str(lifetime_value.quantize(_TWO_DP, rounding=ROUND_HALF_UP)),
+        "paid_orders_count": paid_orders_count,
+    }
+    raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    timestamp = str(int(time.time()))
+    signature = sign_timestamped_payload(
+        raw_body, timestamp, crm_settings.webhook_secret
+    )
+
+    # 2. Надсилаємо HTTP POST без системного проксі з таймаутом 5 с
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(
+        crm_settings.store_webhook_url,
+        data=raw_body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-Corpus-Crm-Timestamp": timestamp,
+            "X-Corpus-Crm-Signature": signature,
+        },
+    )
+    try:
+        with opener.open(req, timeout=5) as resp:
+            return 200 <= resp.status < 300
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        logger.warning(
+            "Не вдалося доставити VIP-вебхук у CORPUS TERRAE для user_id=%s: %s",
+            external_user_id,
+            exc,
+        )
+        return False
+
+
+def _format_customer_row(row: dict) -> dict:
+    """Відформатувати рядок crm_customers у чистий JSON-словник."""
+    return {
+        "id": row["id"],
+        "external_user_id": row["external_user_id"],
+        "email": row["email"],
+        "full_name": row["full_name"],
+        "phone": row["phone"],
+        "tier": row["tier"],
+        "segment": row["segment"],
+        "orders_count": int(row["orders_count"]),
+        "paid_orders_count": int(row["paid_orders_count"]),
+        "lifetime_value": money_float(row["lifetime_value"]),
+        "avg_order_value": money_float(row["avg_order_value"]),
+        "tags": list(row["tags"] or []),
+        "last_order_at": (
+            row["last_order_at"].isoformat() if row["last_order_at"] else None
+        ),
+        "vip_promoted_at": (
+            row["vip_promoted_at"].isoformat() if row["vip_promoted_at"] else None
+        ),
+        "updated_at": row["updated_at"].isoformat(),
+    }
+
+
+def _upsert_customer_in_tx(
+    cur,
+    *,
+    external_user_id: int,
+    email: str,
+    full_name: str,
+    phone: str | None = None,
+    tier: str = "standard",
+) -> dict:
+    """Знайти або створити клієнта в crm_customers із блокуванням FOR UPDATE."""
+    # 1. Створюємо запис клієнта, якщо його ще не було в crm_db
+    cur.execute(
+        """
+        INSERT INTO crm_customers (
+            external_user_id, email, full_name, phone, tier
+        )
+        VALUES (%s, %s, %s, %s, %s)
+        ON CONFLICT (external_user_id) DO UPDATE
+        SET email = EXCLUDED.email,
+            full_name = EXCLUDED.full_name,
+            phone = COALESCE(EXCLUDED.phone, crm_customers.phone),
+            updated_at = now()
+        RETURNING id
+        """,
+        (
+            external_user_id,
+            email.strip().lower(),
+            full_name.strip() or email.strip(),
+            phone,
+            "vip" if tier == "vip" else "standard",
+        ),
+    )
+    customer_id = cur.fetchone()["id"]
+
+    # 2. Блокуємо рядок клієнта FOR UPDATE для безпечного оновлення LTV/VIP
+    cur.execute(
+        """
+        SELECT id, external_user_id, email, full_name, phone, tier, segment,
+               orders_count, paid_orders_count, lifetime_value, avg_order_value,
+               tags, last_order_at, vip_promoted_at, updated_at
+        FROM crm_customers
+        WHERE id = %s
+        FOR UPDATE
+        """,
+        (customer_id,),
+    )
+    return cur.fetchone()
+
+
+def _log_communication_in_tx(
+    cur,
+    *,
+    customer_id: int,
+    channel: str,
+    template_key: str,
+    subject: str,
+    body: str,
+    source_event_id: str | None = None,
+) -> dict:
+    """Записати повідомлення в журнал комунікацій crm_communications."""
+    cur.execute(
+        """
+        INSERT INTO crm_communications (
+            customer_id, channel, template_key, subject, body,
+            status, source_event_id
+        )
+        VALUES (%s, %s, %s, %s, %s, 'sent', %s)
+        RETURNING id, customer_id, channel, template_key, subject, body,
+                  status, source_event_id, created_at
+        """,
+        (customer_id, channel, template_key, subject, body, source_event_id),
+    )
+    row = cur.fetchone()
+    return {
+        "id": row["id"],
+        "customer_id": row["customer_id"],
+        "channel": row["channel"],
+        "template_key": row["template_key"],
+        "subject": row["subject"],
+        "body": row["body"],
+        "status": row["status"],
+        "source_event_id": row["source_event_id"],
+        "created_at": row["created_at"].isoformat(),
+    }
+
+
+def login_operator(email: str, password: str) -> dict:
+    """Автентифікувати CRM-оператора та створити відкличну сесію в crm_sessions."""
+    with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
+        # 1. Шукаємо активного оператора за email
+        cur.execute(
+            """
+            SELECT id, email, password_hash, full_name, role, is_active
+            FROM crm_operators
+            WHERE LOWER(email) = LOWER(%s)
+            """,
+            (email.strip().lower(),),
+        )
+        op = cur.fetchone()
+        if op is None or not op["is_active"]:
+            raise CrmError("Невірний email або пароль оператора CRM", 401)
+
+        # 2. Перевіряємо PBKDF2-хеш пароля в constant-time
+        if not verify_password(password, op["password_hash"]):
+            raise CrmError("Невірний email або пароль оператора CRM", 401)
+
+        # 3. Створюємо токен сесії й зберігаємо лише його SHA-256 хеш
+        raw_token, token_hash = generate_session_token()
+        expires_at = datetime.now(UTC) + timedelta(
+            seconds=crm_settings.operator_session_ttl_seconds
+        )
+        cur.execute(
+            """
+            INSERT INTO crm_sessions (operator_id, token_hash, expires_at)
+            VALUES (%s, %s, %s)
+            """,
+            (op["id"], token_hash, expires_at),
+        )
+
+    return {
+        "access_token": raw_token,
+        "token_type": "bearer",
+        "expires_at": expires_at.isoformat(),
+        "operator": {
+            "id": op["id"],
+            "email": op["email"],
+            "full_name": op["full_name"],
+            "role": op["role"],
+        },
+    }
+
+
+def authenticate_operator_token(raw_token: str) -> dict:
+    """Перевірити Bearer-токен оператора в crm_sessions і повернути його профіль."""
+    # 1. Обчислюємо SHA-256 хеш токена й перевіряємо активність сесії
+    token_hash = hash_session_token(raw_token)
+    with get_crm_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT s.id AS session_id, s.expires_at, s.revoked_at,
+                   o.id, o.email, o.full_name, o.role, o.is_active
+            FROM crm_sessions s
+            JOIN crm_operators o ON o.id = s.operator_id
+            WHERE s.token_hash = %s
+            """,
+            (token_hash,),
+        )
+        row = cur.fetchone()
+        if (
+            row is None
+            or row["revoked_at"] is not None
+            or not row["is_active"]
+            or row["expires_at"] <= datetime.now(UTC)
+        ):
+            raise CrmError("Сесія CRM недійсна або завершена", 401)
+
+        return {
+            "id": row["id"],
+            "session_id": row["session_id"],
+            "email": row["email"],
+            "full_name": row["full_name"],
+            "role": row["role"],
+        }
+
+
+def logout_operator_token(raw_token: str) -> dict:
+    """Відкликати поточну сесію оператора в crm_sessions."""
+    token_hash = hash_session_token(raw_token)
+    with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE crm_sessions
+            SET revoked_at = now()
+            WHERE token_hash = %s AND revoked_at IS NULL
+            """,
+            (token_hash,),
+        )
+    return {"ok": True}
+
+
+def ingest_outbox_event(event: dict) -> dict:
+    """Ідемпотентно обробити подію з Outbox Relay: LTV, VIP, Back-in-Stock, лог."""
+    # 1. Валідуємо обов'язкові поля конверту події (event_id як UUID та event_type)
+    raw_event_id = str(event.get("event_id") or "").strip()
+    event_type = str(event.get("event_type") or "").strip()
+    if not raw_event_id or not event_type:
+        raise CrmError("Подія повинна містити event_id та event_type", 400)
+    try:
+        parsed_event_id = str(uuid.UUID(raw_event_id))
+    except ValueError as exc:
+        raise CrmError("Некоректний UUID у полі event_id", 400) from exc
+
+    payload = event.get("payload") or {}
+    customer_meta = event.get("customer")
+    order_meta = event.get("order") or {}
+    variant_meta = event.get("variant") or {}
+
+    vip_webhook_target: dict | None = None
+    back_in_stock_notified = 0
+    communications_created = 0
+
+    with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
+        # 2. Дедуплікуємо подію в processed_events (захист від повторної доставки)
+        cur.execute(
+            """
+            INSERT INTO processed_events (event_id, event_type, source_service)
+            VALUES (%s::uuid, %s, %s)
+            ON CONFLICT (event_id) DO NOTHING
+            RETURNING event_id
+            """,
+            (
+                parsed_event_id,
+                event_type,
+                str(event.get("source_service") or "corpus_terrae"),
+            ),
+        )
+        if cur.fetchone() is None:
+            return {
+                "ok": True,
+                "duplicate": True,
+                "event_id": parsed_event_id,
+            }
+
+        # 3. Обробляємо поповнення складу -> автоматичні сповіщення Back-in-Stock
+        if event_type in ("supply.received", "stock.transferred"):
+            target_variant_id = variant_meta.get("variant_id")
+            target_sku = str(
+                variant_meta.get("sku") or payload.get("sku") or ""
+            ).strip()
+            subs: list[dict] = []
+            if target_variant_id:
+                cur.execute(
+                    """
+                    SELECT b.id, b.customer_id, b.product_name, b.size, b.color, b.sku
+                    FROM back_in_stock_subscriptions b
+                    WHERE b.status = 'active' AND b.variant_id = %s
+                    FOR UPDATE
+                    """,
+                    (int(target_variant_id),),
+                )
+                subs = cur.fetchall()
+            elif target_sku:
+                cur.execute(
+                    """
+                    SELECT b.id, b.customer_id, b.product_name, b.size, b.color, b.sku
+                    FROM back_in_stock_subscriptions b
+                    WHERE b.status = 'active' AND UPPER(b.sku) = UPPER(%s)
+                    FOR UPDATE
+                    """,
+                    (target_sku,),
+                )
+                subs = cur.fetchall()
+
+            for sub in subs:
+                cur.execute(
+                    """
+                    UPDATE back_in_stock_subscriptions
+                    SET status = 'notified', notified_at = now()
+                    WHERE id = %s
+                    """,
+                    (sub["id"],),
+                )
+                _log_communication_in_tx(
+                    cur,
+                    customer_id=sub["customer_id"],
+                    channel="email",
+                    template_key="back_in_stock",
+                    subject=f"Знову в наявності: {sub['product_name']} ({sub['size']})",
+                    body=(
+                        f"Модель «{sub['product_name']}» у розмірі {sub['size']} "
+                        f"({sub['color']}, SKU {sub['sku']}) щойно надійшла на склад "
+                        "CORPUS TERRAE. Встигніть оформити замовлення на вітрині."
+                    ),
+                    source_event_id=parsed_event_id,
+                )
+                back_in_stock_notified += 1
+                communications_created += 1
+
+        # 4. Обробляємо клієнтські події замовлень/оплат -> LTV, VIP і журнал листів
+        if isinstance(customer_meta, dict) and customer_meta.get("external_user_id"):
+            cust = _upsert_customer_in_tx(
+                cur,
+                external_user_id=int(customer_meta["external_user_id"]),
+                email=str(customer_meta["email"]),
+                full_name=str(customer_meta.get("full_name") or customer_meta["email"]),
+                phone=customer_meta.get("phone"),
+                tier=str(customer_meta.get("tier") or "standard"),
+            )
+            orders_count = int(cust["orders_count"])
+            paid_orders_count = int(cust["paid_orders_count"])
+            ltv = Decimal(str(cust["lifetime_value"]))
+            last_order_at = cust["last_order_at"]
+            order_id = order_meta.get("order_id") or payload.get("order_id")
+            order_total = Decimal(
+                str(order_meta.get("total") or payload.get("total") or "0.00")
+            ).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+
+            if event_type in ("order.created", "order.pos_created"):
+                orders_count += 1
+                last_order_at = datetime.now(UTC)
+                _log_communication_in_tx(
+                    cur,
+                    customer_id=cust["id"],
+                    channel="email",
+                    template_key="order_created",
+                    subject=f"Замовлення №{order_id} прийнято · CORPUS TERRAE",
+                    body=(
+                        f"Дякуємо за замовлення №{order_id} на суму {order_total} UAH. "
+                        "Статус і деталі доставки доступні у вашому кабінеті."
+                    ),
+                    source_event_id=parsed_event_id,
+                )
+                communications_created += 1
+
+            elif event_type == "payment.succeeded":
+                paid_orders_count += 1
+                ltv = (ltv + order_total).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+                last_order_at = datetime.now(UTC)
+                tracking = payload.get("tracking_number") or order_meta.get(
+                    "tracking_number"
+                )
+                tracking_note = f" Номер відправлення: {tracking}." if tracking else ""
+                _log_communication_in_tx(
+                    cur,
+                    customer_id=cust["id"],
+                    channel="email",
+                    template_key="payment_succeeded",
+                    subject=f"Оплату замовлення №{order_id} підтверджено",
+                    body=(
+                        f"Оплату на суму {order_total} UAH успішно зараховано."
+                        f"{tracking_note}"
+                    ),
+                    source_event_id=parsed_event_id,
+                )
+                communications_created += 1
+
+            elif event_type == "order.refunded":
+                if paid_orders_count > 0:
+                    paid_orders_count -= 1
+                ltv = max(
+                    Decimal("0.00"),
+                    (ltv - order_total).quantize(_TWO_DP, rounding=ROUND_HALF_UP),
+                )
+                _log_communication_in_tx(
+                    cur,
+                    customer_id=cust["id"],
+                    channel="email",
+                    template_key="order_refunded",
+                    subject=f"Повернення коштів за замовленням №{order_id}",
+                    body=(
+                        f"Замовлення №{order_id} скасовано, повернення на суму "
+                        f"{order_total} UAH оформлено."
+                    ),
+                    source_event_id=parsed_event_id,
+                )
+                communications_created += 1
+
+            elif event_type == "order.status_updated":
+                new_status = str(
+                    payload.get("status") or order_meta.get("status") or ""
+                )
+                if payload.get("mark_paid") is True:
+                    paid_orders_count += 1
+                    ltv = (ltv + order_total).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+                _log_communication_in_tx(
+                    cur,
+                    customer_id=cust["id"],
+                    channel="in_app",
+                    template_key="order_status_updated",
+                    subject=f"Оновлення статусу замовлення №{order_id}: {new_status}",
+                    body=(
+                        f"Статус вашого замовлення №{order_id} змінено на "
+                        f"«{new_status}»."
+                    ),
+                    source_event_id=parsed_event_id,
+                )
+                communications_created += 1
+
+            elif event_type == "receipt.issued":
+                fiscal_code = payload.get("fiscal_code") or "ПРРО"
+                _log_communication_in_tx(
+                    cur,
+                    customer_id=cust["id"],
+                    channel="email",
+                    template_key="receipt_issued",
+                    subject=f"Фіскальний чек ПРРО за замовленням №{order_id}",
+                    body=(
+                        f"Сформовано електронний фіскальний чек ({fiscal_code}) "
+                        f"для замовлення №{order_id}."
+                    ),
+                    source_event_id=parsed_event_id,
+                )
+                communications_created += 1
+
+            # 5. Перераховуємо AOV, сегмент і перевіряємо автоматичний VIP-апгрейд
+            aov, new_tier, new_segment, just_promoted = compute_customer_metrics(
+                ltv,
+                paid_orders_count,
+                current_tier=cust["tier"],
+            )
+            vip_promoted_at = (
+                datetime.now(UTC) if just_promoted else cust["vip_promoted_at"]
+            )
+            cur.execute(
+                """
+                UPDATE crm_customers
+                SET orders_count = %s,
+                    paid_orders_count = %s,
+                    lifetime_value = %s,
+                    avg_order_value = %s,
+                    tier = %s,
+                    segment = %s,
+                    last_order_at = %s,
+                    vip_promoted_at = %s,
+                    updated_at = now()
+                WHERE id = %s
+                """,
+                (
+                    orders_count,
+                    paid_orders_count,
+                    ltv,
+                    aov,
+                    new_tier,
+                    new_segment,
+                    last_order_at,
+                    vip_promoted_at,
+                    cust["id"],
+                ),
+            )
+            if just_promoted:
+                _log_communication_in_tx(
+                    cur,
+                    customer_id=cust["id"],
+                    channel="email",
+                    template_key="vip_upgrade",
+                    subject="Вітаємо в CORPUS TERRAE VIP",
+                    body=(
+                        f"Ваш загальний обсяг покупок досяг {ltv} UAH "
+                        f"({paid_orders_count} оплачених замовлень). "
+                        "Ваш акаунт автоматично отримав статус VIP."
+                    ),
+                    source_event_id=parsed_event_id,
+                )
+                communications_created += 1
+                vip_webhook_target = {
+                    "external_user_id": cust["external_user_id"],
+                    "email": cust["email"],
+                    "lifetime_value": ltv,
+                    "paid_orders_count": paid_orders_count,
+                }
+
+    # 6. Поза межами БД-транзакції відправляємо підписаний VIP-вебхук у магазин
+    vip_webhook_delivered = False
+    if vip_webhook_target is not None:
+        vip_webhook_delivered = _dispatch_vip_upgrade_webhook(**vip_webhook_target)
+
+    return {
+        "ok": True,
+        "duplicate": False,
+        "event_id": parsed_event_id,
+        "event_type": event_type,
+        "back_in_stock_notified": back_in_stock_notified,
+        "communications_created": communications_created,
+        "vip_promoted": vip_webhook_target is not None,
+        "vip_webhook_delivered": vip_webhook_delivered,
+    }
+
+
+def sync_backfill_customers(req: BackfillSyncRequest) -> dict:
+    """Ідемпотентно синхронізувати історичних клієнтів та їхні LTV із store_db."""
+    synced = 0
+    promoted_targets: list[dict] = []
+
+    with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
+        # 1. Оновлюємо або створюємо кожного клієнта з точним Decimal LTV/AOV
+        for item in req.customers:
+            cust = _upsert_customer_in_tx(
+                cur,
+                external_user_id=item.external_user_id,
+                email=item.email,
+                full_name=item.full_name,
+                phone=item.phone,
+                tier=item.tier,
+            )
+            effective_tier = "vip" if "vip" in (cust["tier"], item.tier) else "standard"
+            ltv = Decimal(str(item.lifetime_value)).quantize(
+                _TWO_DP, rounding=ROUND_HALF_UP
+            )
+            aov, new_tier, new_segment, just_promoted = compute_customer_metrics(
+                ltv,
+                item.paid_orders_count,
+                current_tier=effective_tier,
+            )
+            vip_promoted_at = (
+                datetime.now(UTC) if just_promoted else cust["vip_promoted_at"]
+            )
+            cur.execute(
+                """
+                UPDATE crm_customers
+                SET orders_count = GREATEST(orders_count, %s),
+                    paid_orders_count = GREATEST(paid_orders_count, %s),
+                    lifetime_value = GREATEST(lifetime_value, %s),
+                    avg_order_value = %s,
+                    tier = %s,
+                    segment = %s,
+                    last_order_at = COALESCE(%s, last_order_at),
+                    vip_promoted_at = %s,
+                    updated_at = now()
+                WHERE id = %s
+                """,
+                (
+                    item.orders_count,
+                    item.paid_orders_count,
+                    ltv,
+                    aov,
+                    new_tier,
+                    new_segment,
+                    item.last_order_at,
+                    vip_promoted_at,
+                    cust["id"],
+                ),
+            )
+            synced += 1
+            if just_promoted:
+                promoted_targets.append(
+                    {
+                        "external_user_id": item.external_user_id,
+                        "email": item.email,
+                        "lifetime_value": ltv,
+                        "paid_orders_count": item.paid_orders_count,
+                    }
+                )
+
+    # 2. Доставляємо VIP-вебхуки для клієнтів, які пройшли поріг під час backfill
+    delivered = 0
+    for target in promoted_targets:
+        if _dispatch_vip_upgrade_webhook(**target):
+            delivered += 1
+
+    return {
+        "ok": True,
+        "synced_customers": synced,
+        "vip_promoted_count": len(promoted_targets),
+        "vip_webhooks_delivered": delivered,
+    }
+
+
+def get_crm_overview() -> dict:
+    """Повернути KPI-дашборд CORPUS CRM для панелі операторів."""
+    with get_crm_connection() as conn, conn.cursor() as cur:
+        # 1. Агрегуємо клієнтів, VIP та сумарний LTV
+        cur.execute(
+            """
+            SELECT COUNT(*) AS total_customers,
+                   COUNT(*) FILTER (WHERE tier = 'vip') AS vip_customers,
+                   COALESCE(SUM(lifetime_value), 0) AS total_ltv
+            FROM crm_customers
+            """
+        )
+        cust_kpi = cur.fetchone()
+
+        # 2. Агрегуємо відкриті тікети, активні Back-in-Stock та комунікації
+        cur.execute(
+            """
+            SELECT COUNT(*) FILTER (
+                       WHERE status IN ('open', 'in_progress', 'waiting_customer')
+                   ) AS open_tickets,
+                   COUNT(*) AS total_tickets
+            FROM crm_tickets
+            """
+        )
+        ticket_kpi = cur.fetchone()
+
+        cur.execute(
+            """
+            SELECT COUNT(*) FILTER (WHERE status = 'active') AS active_subscriptions,
+                   COUNT(*) FILTER (WHERE status = 'notified') AS notified_subscriptions
+            FROM back_in_stock_subscriptions
+            """
+        )
+        bis_kpi = cur.fetchone()
+
+        cur.execute(
+            """
+            SELECT COUNT(*) AS communications_sent,
+                   (SELECT COUNT(*) FROM processed_events) AS processed_events_count
+            FROM crm_communications
+            """
+        )
+        comm_kpi = cur.fetchone()
+
+    return {
+        "total_customers": int(cust_kpi["total_customers"]),
+        "vip_customers": int(cust_kpi["vip_customers"]),
+        "total_ltv": money_float(cust_kpi["total_ltv"]),
+        "open_tickets": int(ticket_kpi["open_tickets"]),
+        "total_tickets": int(ticket_kpi["total_tickets"]),
+        "active_back_in_stock": int(bis_kpi["active_subscriptions"]),
+        "notified_back_in_stock": int(bis_kpi["notified_subscriptions"]),
+        "communications_sent": int(comm_kpi["communications_sent"]),
+        "processed_events_count": int(comm_kpi["processed_events_count"]),
+        "vip_ltv_threshold": money_float(crm_settings.vip_ltv_threshold),
+        "vip_orders_threshold": crm_settings.vip_orders_threshold,
+        "store_public_url": crm_settings.store_public_url,
+    }
+
+
+def list_customers(
+    *,
+    q: str = "",
+    tier: str | None = None,
+    segment: str | None = None,
+    limit: int = 100,
+) -> list[dict]:
+    """Повернути список клієнтів CRM із безпечним пошуком і фільтрами."""
+    conditions: list[str] = ["TRUE"]
+    params: list[object] = []
+
+    clean_q = q.strip()
+    if clean_q:
+        pattern = f"%{escape_ilike(clean_q)}%"
+        conditions.append(
+            r"(email ILIKE %s ESCAPE '\' OR full_name ILIKE %s ESCAPE '\' "
+            r"OR COALESCE(phone, '') ILIKE %s ESCAPE '\')"
+        )
+        params.extend([pattern, pattern, pattern])
+
+    if tier in ("standard", "vip"):
+        conditions.append("tier = %s")
+        params.append(tier)
+
+    if segment in ("new", "active", "vip", "at_risk"):
+        conditions.append("segment = %s")
+        params.append(segment)
+
+    params.append(limit)
+    where_sql = " AND ".join(conditions)
+
+    with get_crm_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT id, external_user_id, email, full_name, phone, tier, segment,
+                   orders_count, paid_orders_count, lifetime_value, avg_order_value,
+                   tags, last_order_at, vip_promoted_at, updated_at
+            FROM crm_customers
+            WHERE {where_sql}
+            ORDER BY lifetime_value DESC, id DESC
+            LIMIT %s
+            """,
+            params,
+        )
+        return [_format_customer_row(row) for row in cur.fetchall()]
+
+
+def get_customer_360(customer_id: int) -> dict:
+    """Повернути повну 360°-картку клієнта: метрики, нотатки, тікети, комунікації."""
+    with get_crm_connection() as conn, conn.cursor() as cur:
+        # 1. Завантажуємо профіль клієнта
+        cur.execute(
+            """
+            SELECT id, external_user_id, email, full_name, phone, tier, segment,
+                   orders_count, paid_orders_count, lifetime_value, avg_order_value,
+                   tags, last_order_at, vip_promoted_at, updated_at
+            FROM crm_customers
+            WHERE id = %s
+            """,
+            (customer_id,),
+        )
+        cust = cur.fetchone()
+        if cust is None:
+            raise CrmError("Клієнта CRM не знайдено", 404)
+
+        # 2. Завантажуємо нотатки, тікети, підписки Back-in-Stock та комунікації
+        cur.execute(
+            """
+            SELECT n.id, n.body, n.is_pinned, n.created_at,
+                   COALESCE(o.full_name, 'Система') AS author_name
+            FROM crm_notes n
+            LEFT JOIN crm_operators o ON o.id = n.author_operator_id
+            WHERE n.customer_id = %s
+            ORDER BY n.is_pinned DESC, n.created_at DESC
+            LIMIT 50
+            """,
+            (customer_id,),
+        )
+        notes = [
+            {
+                "id": r["id"],
+                "body": r["body"],
+                "is_pinned": bool(r["is_pinned"]),
+                "author_name": r["author_name"],
+                "created_at": r["created_at"].isoformat(),
+            }
+            for r in cur.fetchall()
+        ]
+
+        cur.execute(
+            """
+            SELECT id, external_order_id, subject, category, priority, status,
+                   created_at, updated_at, resolved_at
+            FROM crm_tickets
+            WHERE customer_id = %s
+            ORDER BY updated_at DESC
+            LIMIT 30
+            """,
+            (customer_id,),
+        )
+        tickets = [
+            {
+                "id": r["id"],
+                "external_order_id": r["external_order_id"],
+                "subject": r["subject"],
+                "category": r["category"],
+                "priority": r["priority"],
+                "status": r["status"],
+                "created_at": r["created_at"].isoformat(),
+                "updated_at": r["updated_at"].isoformat(),
+                "resolved_at": (
+                    r["resolved_at"].isoformat() if r["resolved_at"] else None
+                ),
+            }
+            for r in cur.fetchall()
+        ]
+
+        cur.execute(
+            """
+            SELECT id, variant_id, sku, product_id, product_name, size, color,
+                   status, created_at, notified_at
+            FROM back_in_stock_subscriptions
+            WHERE customer_id = %s
+            ORDER BY created_at DESC
+            LIMIT 30
+            """,
+            (customer_id,),
+        )
+        subscriptions = [
+            {
+                "id": r["id"],
+                "variant_id": r["variant_id"],
+                "sku": r["sku"],
+                "product_id": r["product_id"],
+                "product_name": r["product_name"],
+                "size": r["size"],
+                "color": r["color"],
+                "status": r["status"],
+                "created_at": r["created_at"].isoformat(),
+                "notified_at": (
+                    r["notified_at"].isoformat() if r["notified_at"] else None
+                ),
+            }
+            for r in cur.fetchall()
+        ]
+
+        cur.execute(
+            """
+            SELECT id, channel, template_key, subject, body, status,
+                   source_event_id, created_at
+            FROM crm_communications
+            WHERE customer_id = %s
+            ORDER BY created_at DESC
+            LIMIT 40
+            """,
+            (customer_id,),
+        )
+        communications = [
+            {
+                "id": r["id"],
+                "channel": r["channel"],
+                "template_key": r["template_key"],
+                "subject": r["subject"],
+                "body": r["body"],
+                "status": r["status"],
+                "source_event_id": r["source_event_id"],
+                "created_at": r["created_at"].isoformat(),
+            }
+            for r in cur.fetchall()
+        ]
+
+    return {
+        "customer": _format_customer_row(cust),
+        "notes": notes,
+        "tickets": tickets,
+        "subscriptions": subscriptions,
+        "communications": communications,
+    }
+
+
+def update_customer(customer_id: int, req: CustomerUpdateRequest) -> dict:
+    """Оновити теги, сегмент або VIP-рівень клієнта з вебхуком при підвищенні."""
+    vip_target: dict | None = None
+    with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, external_user_id, email, full_name, phone, tier, segment,
+                   orders_count, paid_orders_count, lifetime_value, avg_order_value,
+                   tags, last_order_at, vip_promoted_at, updated_at
+            FROM crm_customers
+            WHERE id = %s
+            FOR UPDATE
+            """,
+            (customer_id,),
+        )
+        cust = cur.fetchone()
+        if cust is None:
+            raise CrmError("Клієнта CRM не знайдено", 404)
+
+        new_tier = req.tier if req.tier is not None else cust["tier"]
+        new_segment = req.segment if req.segment is not None else cust["segment"]
+        if new_tier == "vip" and req.segment is None:
+            new_segment = "vip"
+        new_tags = req.tags if req.tags is not None else list(cust["tags"] or [])
+        just_promoted = cust["tier"] != "vip" and new_tier == "vip"
+        vip_promoted_at = (
+            datetime.now(UTC) if just_promoted else cust["vip_promoted_at"]
+        )
+
+        cur.execute(
+            """
+            UPDATE crm_customers
+            SET tier = %s,
+                segment = %s,
+                tags = %s::jsonb,
+                vip_promoted_at = %s,
+                updated_at = now()
+            WHERE id = %s
+            RETURNING id, external_user_id, email, full_name, phone, tier, segment,
+                      orders_count, paid_orders_count, lifetime_value, avg_order_value,
+                      tags, last_order_at, vip_promoted_at, updated_at
+            """,
+            (
+                new_tier,
+                new_segment,
+                json.dumps(new_tags, ensure_ascii=False),
+                vip_promoted_at,
+                customer_id,
+            ),
+        )
+        updated = cur.fetchone()
+        if just_promoted:
+            vip_target = {
+                "external_user_id": updated["external_user_id"],
+                "email": updated["email"],
+                "lifetime_value": Decimal(str(updated["lifetime_value"])),
+                "paid_orders_count": int(updated["paid_orders_count"]),
+            }
+
+    vip_webhook_delivered = (
+        _dispatch_vip_upgrade_webhook(**vip_target) if vip_target else False
+    )
+    return {
+        "customer": _format_customer_row(updated),
+        "vip_webhook_delivered": vip_webhook_delivered,
+    }
+
+
+def add_customer_note(
+    customer_id: int,
+    operator: dict,
+    req: CustomerNoteCreateRequest,
+) -> dict:
+    """Додати нотатку оператора в 360°-картку клієнта."""
+    with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
+        cur.execute("SELECT id FROM crm_customers WHERE id = %s", (customer_id,))
+        if cur.fetchone() is None:
+            raise CrmError("Клієнта CRM не знайдено", 404)
+
+        cur.execute(
+            """
+            INSERT INTO crm_notes (customer_id, author_operator_id, body, is_pinned)
+            VALUES (%s, %s, %s, %s)
+            RETURNING id, body, is_pinned, created_at
+            """,
+            (customer_id, operator["id"], req.body, req.is_pinned),
+        )
+        row = cur.fetchone()
+    return {
+        "note": {
+            "id": row["id"],
+            "body": row["body"],
+            "is_pinned": bool(row["is_pinned"]),
+            "author_name": operator["full_name"],
+            "created_at": row["created_at"].isoformat(),
+        }
+    }
+
+
+def subscribe_back_in_stock_internal(req: InternalBackInStockRequest) -> dict:
+    """Ідемпотентно підписати клієнта на появу SKU у back_in_stock_subscriptions."""
+    with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
+        cust = _upsert_customer_in_tx(
+            cur,
+            external_user_id=req.external_user_id,
+            email=req.email,
+            full_name=req.full_name,
+            phone=req.phone,
+            tier=req.tier,
+        )
+        cur.execute(
+            """
+            SELECT id, variant_id, sku, product_id, product_name, size, color,
+                   status, created_at, notified_at
+            FROM back_in_stock_subscriptions
+            WHERE external_user_id = %s AND variant_id = %s AND status = 'active'
+            """,
+            (req.external_user_id, req.variant_id),
+        )
+        existing = cur.fetchone()
+        if existing is None:
+            cur.execute(
+                """
+                INSERT INTO back_in_stock_subscriptions (
+                    customer_id, external_user_id, variant_id, sku,
+                    product_id, product_name, size, color, status
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'active')
+                RETURNING id, variant_id, sku, product_id, product_name, size, color,
+                          status, created_at, notified_at
+                """,
+                (
+                    cust["id"],
+                    req.external_user_id,
+                    req.variant_id,
+                    req.sku,
+                    req.product_id,
+                    req.product_name,
+                    req.size,
+                    req.color,
+                ),
+            )
+            sub = cur.fetchone()
+        else:
+            sub = existing
+
+        cur.execute(
+            """
+            SELECT variant_id
+            FROM back_in_stock_subscriptions
+            WHERE external_user_id = %s AND status = 'active'
+            ORDER BY created_at DESC
+            """,
+            (req.external_user_id,),
+        )
+        variant_ids = [int(r["variant_id"]) for r in cur.fetchall()]
+
+    return {
+        "subscribed": True,
+        "subscription": {
+            "id": sub["id"],
+            "variant_id": sub["variant_id"],
+            "sku": sub["sku"],
+            "product_id": sub["product_id"],
+            "product_name": sub["product_name"],
+            "size": sub["size"],
+            "color": sub["color"],
+            "status": sub["status"],
+            "created_at": sub["created_at"].isoformat(),
+            "notified_at": (
+                sub["notified_at"].isoformat() if sub["notified_at"] else None
+            ),
+        },
+        "variant_ids": variant_ids,
+    }
+
+
+def list_customer_back_in_stock_internal(external_user_id: int) -> dict:
+    """Повернути підписки Back-in-Stock конкретного клієнта (IDOR-safe)."""
+    with get_crm_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, variant_id, sku, product_id, product_name, size, color,
+                   status, created_at, notified_at
+            FROM back_in_stock_subscriptions
+            WHERE external_user_id = %s
+            ORDER BY created_at DESC
+            LIMIT 50
+            """,
+            (external_user_id,),
+        )
+        rows = cur.fetchall()
+    items = [
+        {
+            "id": r["id"],
+            "variant_id": r["variant_id"],
+            "sku": r["sku"],
+            "product_id": r["product_id"],
+            "product_name": r["product_name"],
+            "size": r["size"],
+            "color": r["color"],
+            "status": r["status"],
+            "created_at": r["created_at"].isoformat(),
+            "notified_at": (r["notified_at"].isoformat() if r["notified_at"] else None),
+        }
+        for r in rows
+    ]
+    active_ids = [item["variant_id"] for item in items if item["status"] == "active"]
+    return {"subscriptions": items, "variant_ids": active_ids}
+
+
+def unsubscribe_back_in_stock_internal(external_user_id: int, variant_id: int) -> dict:
+    """Скасувати активну підписку Back-in-Stock власника."""
+    with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE back_in_stock_subscriptions
+            SET status = 'cancelled'
+            WHERE external_user_id = %s AND variant_id = %s AND status = 'active'
+            """,
+            (external_user_id, variant_id),
+        )
+        cur.execute(
+            """
+            SELECT variant_id
+            FROM back_in_stock_subscriptions
+            WHERE external_user_id = %s AND status = 'active'
+            ORDER BY created_at DESC
+            """,
+            (external_user_id,),
+        )
+        variant_ids = [int(r["variant_id"]) for r in cur.fetchall()]
+    return {"subscribed": False, "variant_id": variant_id, "variant_ids": variant_ids}
+
+
+def _attach_ticket_messages(cur, tickets: list[dict]) -> list[dict]:
+    """Пакетно приєднати повідомлення до списку тікетів (без N+1)."""
+    if not tickets:
+        return []
+    ticket_ids = [t["id"] for t in tickets]
+    cur.execute(
+        """
+        SELECT id, ticket_id, sender_type, sender_name, body, created_at
+        FROM crm_ticket_messages
+        WHERE ticket_id = ANY(%s)
+        ORDER BY created_at ASC, id ASC
+        """,
+        (ticket_ids,),
+    )
+    by_ticket: dict[int, list[dict]] = {tid: [] for tid in ticket_ids}
+    for row in cur.fetchall():
+        by_ticket[row["ticket_id"]].append(
+            {
+                "id": row["id"],
+                "sender_type": row["sender_type"],
+                "sender_name": row["sender_name"],
+                "body": row["body"],
+                "created_at": row["created_at"].isoformat(),
+            }
+        )
+    for ticket in tickets:
+        ticket["messages"] = by_ticket.get(ticket["id"], [])
+    return tickets
+
+
+def create_ticket_internal(req: InternalTicketCreateRequest) -> dict:
+    """Створити звернення в підтримку від клієнта вітрини з першим повідомленням."""
+    with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
+        cust = _upsert_customer_in_tx(
+            cur,
+            external_user_id=req.external_user_id,
+            email=req.email,
+            full_name=req.full_name,
+            phone=req.phone,
+            tier=req.tier,
+        )
+        priority = "high" if cust["tier"] == "vip" else "normal"
+        cur.execute(
+            """
+            INSERT INTO crm_tickets (
+                customer_id, external_order_id, subject, category, priority, status
+            )
+            VALUES (%s, %s, %s, %s, %s, 'open')
+            RETURNING id, customer_id, external_order_id, subject, category,
+                      priority, status, created_at, updated_at, resolved_at
+            """,
+            (
+                cust["id"],
+                req.external_order_id,
+                req.subject,
+                req.category,
+                priority,
+            ),
+        )
+        row = cur.fetchone()
+        cur.execute(
+            """
+            INSERT INTO crm_ticket_messages (
+                ticket_id, sender_type, sender_name, body
+            )
+            VALUES (%s, 'customer', %s, %s)
+            """,
+            (row["id"], cust["full_name"], req.message),
+        )
+        ticket = {
+            "id": row["id"],
+            "customer_id": row["customer_id"],
+            "external_user_id": cust["external_user_id"],
+            "customer_email": cust["email"],
+            "customer_name": cust["full_name"],
+            "customer_tier": cust["tier"],
+            "external_order_id": row["external_order_id"],
+            "subject": row["subject"],
+            "category": row["category"],
+            "priority": row["priority"],
+            "status": row["status"],
+            "created_at": row["created_at"].isoformat(),
+            "updated_at": row["updated_at"].isoformat(),
+            "resolved_at": None,
+        }
+        _attach_ticket_messages(cur, [ticket])
+    return {"ticket": ticket}
+
+
+def list_customer_tickets_internal(external_user_id: int) -> dict:
+    """Повернути всі тікети конкретного клієнта з повідомленнями (IDOR-safe)."""
+    with get_crm_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT t.id, t.customer_id, c.external_user_id, c.email AS customer_email,
+                   c.full_name AS customer_name, c.tier AS customer_tier,
+                   t.external_order_id, t.subject, t.category, t.priority,
+                   t.status, t.created_at, t.updated_at, t.resolved_at
+            FROM crm_tickets t
+            JOIN crm_customers c ON c.id = t.customer_id
+            WHERE c.external_user_id = %s
+            ORDER BY t.updated_at DESC, t.id DESC
+            LIMIT 30
+            """,
+            (external_user_id,),
+        )
+        tickets = [
+            {
+                "id": r["id"],
+                "customer_id": r["customer_id"],
+                "external_user_id": r["external_user_id"],
+                "customer_email": r["customer_email"],
+                "customer_name": r["customer_name"],
+                "customer_tier": r["customer_tier"],
+                "external_order_id": r["external_order_id"],
+                "subject": r["subject"],
+                "category": r["category"],
+                "priority": r["priority"],
+                "status": r["status"],
+                "created_at": r["created_at"].isoformat(),
+                "updated_at": r["updated_at"].isoformat(),
+                "resolved_at": (
+                    r["resolved_at"].isoformat() if r["resolved_at"] else None
+                ),
+            }
+            for r in cur.fetchall()
+        ]
+        _attach_ticket_messages(cur, tickets)
+    return {"tickets": tickets}
+
+
+def add_customer_ticket_message_internal(
+    ticket_id: int,
+    req: InternalTicketReplyRequest,
+) -> dict:
+    """Додати повідомлення клієнта у його власний тікет (IDOR-safe)."""
+    with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT t.id, t.status, c.external_user_id
+            FROM crm_tickets t
+            JOIN crm_customers c ON c.id = t.customer_id
+            WHERE t.id = %s AND c.external_user_id = %s
+            FOR UPDATE
+            """,
+            (ticket_id, req.external_user_id),
+        )
+        ticket = cur.fetchone()
+        if ticket is None:
+            raise CrmError("Тікет не знайдено або він належить іншому клієнту", 404)
+        if ticket["status"] == "closed":
+            raise CrmError("Тікет уже закрито — створіть нове звернення", 409)
+
+        cur.execute(
+            """
+            INSERT INTO crm_ticket_messages (
+                ticket_id, sender_type, sender_name, body
+            )
+            VALUES (%s, 'customer', %s, %s)
+            RETURNING id, sender_type, sender_name, body, created_at
+            """,
+            (ticket_id, req.sender_name, req.body),
+        )
+        msg = cur.fetchone()
+        new_status = (
+            "open" if ticket["status"] == "waiting_customer" else ticket["status"]
+        )
+        cur.execute(
+            "UPDATE crm_tickets SET status = %s, updated_at = now() WHERE id = %s",
+            (new_status, ticket_id),
+        )
+    return {
+        "message": {
+            "id": msg["id"],
+            "sender_type": msg["sender_type"],
+            "sender_name": msg["sender_name"],
+            "body": msg["body"],
+            "created_at": msg["created_at"].isoformat(),
+        }
+    }
+
+
+def list_tickets_operator(
+    *,
+    status: str | None = None,
+    priority: str | None = None,
+    limit: int = 80,
+) -> list[dict]:
+    """Повернути чергу тікетів підтримки для операторів CORPUS CRM."""
+    conditions: list[str] = ["TRUE"]
+    params: list[object] = []
+    if status in ("open", "in_progress", "waiting_customer", "resolved", "closed"):
+        conditions.append("t.status = %s")
+        params.append(status)
+    if priority in ("low", "normal", "high", "urgent"):
+        conditions.append("t.priority = %s")
+        params.append(priority)
+    params.append(limit)
+    where_sql = " AND ".join(conditions)
+
+    with get_crm_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT t.id, t.customer_id, c.external_user_id, c.email AS customer_email,
+                   c.full_name AS customer_name, c.tier AS customer_tier,
+                   t.external_order_id, t.subject, t.category, t.priority,
+                   t.status, op.full_name AS assigned_operator_name,
+                   t.created_at, t.updated_at, t.resolved_at
+            FROM crm_tickets t
+            JOIN crm_customers c ON c.id = t.customer_id
+            LEFT JOIN crm_operators op ON op.id = t.assigned_operator_id
+            WHERE {where_sql}
+            ORDER BY
+                CASE t.status
+                    WHEN 'open' THEN 0
+                    WHEN 'in_progress' THEN 1
+                    WHEN 'waiting_customer' THEN 2
+                    WHEN 'resolved' THEN 3
+                    ELSE 4
+                END,
+                t.updated_at DESC
+            LIMIT %s
+            """,
+            params,
+        )
+        tickets = [
+            {
+                "id": r["id"],
+                "customer_id": r["customer_id"],
+                "external_user_id": r["external_user_id"],
+                "customer_email": r["customer_email"],
+                "customer_name": r["customer_name"],
+                "customer_tier": r["customer_tier"],
+                "external_order_id": r["external_order_id"],
+                "subject": r["subject"],
+                "category": r["category"],
+                "priority": r["priority"],
+                "status": r["status"],
+                "assigned_operator_name": r["assigned_operator_name"],
+                "created_at": r["created_at"].isoformat(),
+                "updated_at": r["updated_at"].isoformat(),
+                "resolved_at": (
+                    r["resolved_at"].isoformat() if r["resolved_at"] else None
+                ),
+            }
+            for r in cur.fetchall()
+        ]
+        _attach_ticket_messages(cur, tickets)
+    return tickets
+
+
+def update_ticket_operator(
+    ticket_id: int,
+    operator: dict,
+    req: TicketUpdateRequest,
+) -> dict:
+    """Оновити статус, пріоритет або призначеного оператора тікета."""
+    with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, customer_id, subject, priority, status, assigned_operator_id,
+                   resolved_at
+            FROM crm_tickets
+            WHERE id = %s
+            FOR UPDATE
+            """,
+            (ticket_id,),
+        )
+        ticket = cur.fetchone()
+        if ticket is None:
+            raise CrmError("Тікет не знайдено", 404)
+
+        new_status = req.status if req.status is not None else ticket["status"]
+        new_priority = req.priority if req.priority is not None else ticket["priority"]
+        new_assigned = (
+            operator["id"] if req.assign_to_me else ticket["assigned_operator_id"]
+        )
+        resolved_at = (
+            datetime.now(UTC)
+            if new_status in ("resolved", "closed") and ticket["resolved_at"] is None
+            else ticket["resolved_at"]
+        )
+        cur.execute(
+            """
+            UPDATE crm_tickets
+            SET status = %s,
+                priority = %s,
+                assigned_operator_id = %s,
+                resolved_at = %s,
+                updated_at = now()
+            WHERE id = %s
+            RETURNING id, status, priority, resolved_at, updated_at
+            """,
+            (new_status, new_priority, new_assigned, resolved_at, ticket_id),
+        )
+        row = cur.fetchone()
+    return {
+        "ticket": {
+            "id": row["id"],
+            "status": row["status"],
+            "priority": row["priority"],
+            "resolved_at": (
+                row["resolved_at"].isoformat() if row["resolved_at"] else None
+            ),
+            "updated_at": row["updated_at"].isoformat(),
+        }
+    }
+
+
+def add_operator_ticket_message(
+    ticket_id: int,
+    operator: dict,
+    body: str,
+) -> dict:
+    """Відповісти клієнту в тікеті й записати повідомлення в crm_communications."""
+    with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, customer_id, subject, status
+            FROM crm_tickets
+            WHERE id = %s
+            FOR UPDATE
+            """,
+            (ticket_id,),
+        )
+        ticket = cur.fetchone()
+        if ticket is None:
+            raise CrmError("Тікет не знайдено", 404)
+
+        cur.execute(
+            """
+            INSERT INTO crm_ticket_messages (
+                ticket_id, sender_type, sender_name, body
+            )
+            VALUES (%s, 'operator', %s, %s)
+            RETURNING id, sender_type, sender_name, body, created_at
+            """,
+            (ticket_id, operator["full_name"], body),
+        )
+        msg = cur.fetchone()
+        next_status = (
+            "waiting_customer"
+            if ticket["status"] in ("open", "in_progress")
+            else ticket["status"]
+        )
+        cur.execute(
+            """
+            UPDATE crm_tickets
+            SET status = %s,
+                assigned_operator_id = COALESCE(assigned_operator_id, %s),
+                updated_at = now()
+            WHERE id = %s
+            """,
+            (next_status, operator["id"], ticket_id),
+        )
+        _log_communication_in_tx(
+            cur,
+            customer_id=ticket["customer_id"],
+            channel="in_app",
+            template_key="ticket_reply",
+            subject=f"Відповідь підтримки · Тікет №{ticket_id}: {ticket['subject']}",
+            body=body,
+        )
+    return {
+        "message": {
+            "id": msg["id"],
+            "sender_type": msg["sender_type"],
+            "sender_name": msg["sender_name"],
+            "body": msg["body"],
+            "created_at": msg["created_at"].isoformat(),
+        },
+        "ticket_status": next_status,
+    }
+
+
+def list_customer_notifications_internal(
+    external_user_id: int,
+    limit: int = 30,
+) -> dict:
+    """Повернути персональні сповіщення клієнта з crm_communications (IDOR-safe)."""
+    with get_crm_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT m.id, m.channel, m.template_key, m.subject, m.body,
+                   m.status, m.created_at
+            FROM crm_communications m
+            JOIN crm_customers c ON c.id = m.customer_id
+            WHERE c.external_user_id = %s
+            ORDER BY m.created_at DESC, m.id DESC
+            LIMIT %s
+            """,
+            (external_user_id, limit),
+        )
+        items = [
+            {
+                "id": r["id"],
+                "channel": r["channel"],
+                "template_key": r["template_key"],
+                "subject": r["subject"],
+                "body": r["body"],
+                "status": r["status"],
+                "created_at": r["created_at"].isoformat(),
+            }
+            for r in cur.fetchall()
+        ]
+    return {"notifications": items}
+
+
+def list_back_in_stock_operator(
+    *,
+    status: str | None = None,
+    limit: int = 100,
+) -> list[dict]:
+    """Повернути список підписок Back-in-Stock для операторів CORPUS CRM."""
+    where_sql = (
+        "WHERE b.status = %s" if status in ("active", "notified", "cancelled") else ""
+    )
+    params: list[object] = (
+        [status, limit] if status in ("active", "notified", "cancelled") else [limit]
+    )
+    with get_crm_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT b.id, b.customer_id, c.email AS customer_email,
+                   c.full_name AS customer_name, b.variant_id, b.sku,
+                   b.product_id, b.product_name, b.size, b.color,
+                   b.status, b.created_at, b.notified_at
+            FROM back_in_stock_subscriptions b
+            JOIN crm_customers c ON c.id = b.customer_id
+            {where_sql}
+            ORDER BY CASE WHEN b.status = 'active' THEN 0 ELSE 1 END,
+                     b.created_at DESC
+            LIMIT %s
+            """,
+            params,
+        )
+        return [
+            {
+                "id": r["id"],
+                "customer_id": r["customer_id"],
+                "customer_email": r["customer_email"],
+                "customer_name": r["customer_name"],
+                "variant_id": r["variant_id"],
+                "sku": r["sku"],
+                "product_id": r["product_id"],
+                "product_name": r["product_name"],
+                "size": r["size"],
+                "color": r["color"],
+                "status": r["status"],
+                "created_at": r["created_at"].isoformat(),
+                "notified_at": (
+                    r["notified_at"].isoformat() if r["notified_at"] else None
+                ),
+            }
+            for r in cur.fetchall()
+        ]
+
+
+def list_communications_operator(limit: int = 80) -> list[dict]:
+    """Повернути журнал комунікацій усіх клієнтів для операторів CORPUS CRM."""
+    with get_crm_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT m.id, m.customer_id, c.email AS customer_email,
+                   c.full_name AS customer_name, m.channel, m.template_key,
+                   m.subject, m.body, m.status, m.source_event_id, m.created_at
+            FROM crm_communications m
+            JOIN crm_customers c ON c.id = m.customer_id
+            ORDER BY m.created_at DESC, m.id DESC
+            LIMIT %s
+            """,
+            (limit,),
+        )
+        return [
+            {
+                "id": r["id"],
+                "customer_id": r["customer_id"],
+                "customer_email": r["customer_email"],
+                "customer_name": r["customer_name"],
+                "channel": r["channel"],
+                "template_key": r["template_key"],
+                "subject": r["subject"],
+                "body": r["body"],
+                "status": r["status"],
+                "source_event_id": r["source_event_id"],
+                "created_at": r["created_at"].isoformat(),
+            }
+            for r in cur.fetchall()
+        ]

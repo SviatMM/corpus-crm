@@ -1,0 +1,119 @@
+/* CORPUS CRM · Editorial Precision Design Tokens (Light + Dark Theme) */
+
+:root {
+  --bg: #f5f3ee;
+  --bg-subtle: #ece9e1;
+  --surface: #ffffff;
+  --surface-elevated: #ffffff;
+  --surface-hover: #faf8f4;
+  --sidebar-bg: #171614;
+  --sidebar-surface: #22201d;
+  --sidebar-border: #2c2925;
+  --sidebar-ink: #f3f1ec;
+  --sidebar-muted: #9e9990;
+
+  --ink: #161513;
+  --ink-secondary: #43403a;
+  --muted: #6e6a62;
+  --line: #ded8cd;
+  --line-strong: #c6bfb2;
+
+  --accent: #161513;
+  --accent-ink: #ffffff;
+  --accent-soft: #eae6dd;
+
+  --vip: #8c6228;
+  --vip-bg: #f6ecd9;
+  --vip-border: #dfcaa1;
+
+  --ok: #1f6b47;
+  --ok-bg: #e4f3eb;
+  --ok-border: #b8dfc9;
+
+  --warn: #9a4b1e;
+  --warn-bg: #fbeee4;
+  --warn-border: #ebc6ad;
+
+  --danger: #a32929;
+  --danger-bg: #fce9e9;
+  --danger-border: #ebb9b9;
+
+  --info: #22548a;
+  --info-bg: #e7f0fa;
+  --info-border: #bdd4ec;
+
+  --violet: #5e3d9c;
+  --violet-bg: #f1ebfc;
+  --violet-border: #d5c5f4;
+
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+
+  --shadow-sm: 0 1px 2px rgba(22, 21, 19, 0.05);
+  --shadow-md: 0 10px 30px rgba(22, 21, 19, 0.12);
+  --shadow-drawer: -12px 0 36px rgba(22, 21, 19, 0.18);
+
+  --sidebar-width: 252px;
+  --topbar-height: 58px;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --z-topbar: 20;
+  --z-sidebar: 30;
+  --z-drawer: 45;
+  --z-modal: 55;
+  --z-toast: 65;
+}
+
+[data-theme="dark"] {
+  --bg: #10100f;
+  --bg-subtle: #181715;
+  --surface: #181716;
+  --surface-elevated: #201f1d;
+  --surface-hover: #242220;
+  --sidebar-bg: #0c0c0b;
+  --sidebar-surface: #171614;
+  --sidebar-border: #262420;
+  --sidebar-ink: #f3f1ec;
+  --sidebar-muted: #8b867d;
+
+  --ink: #f2efe9;
+  --ink-secondary: #cbc6bc;
+  --muted: #938e85;
+  --line: #2a2824;
+  --line-strong: #3c3933;
+
+  --accent: #f2efe9;
+  --accent-ink: #141311;
+  --accent-soft: #262420;
+
+  --vip: #e0b36a;
+  --vip-bg: #2c2416;
+  --vip-border: #554222;
+
+  --ok: #5cd095;
+  --ok-bg: #13291e;
+  --ok-border: #224d37;
+
+  --warn: #f09c64;
+  --warn-bg: #2d1e13;
+  --warn-border: #55351f;
+
+  --danger: #f07878;
+  --danger-bg: #2e1616;
+  --danger-border: #5c2727;
+
+  --info: #7ab8f5;
+  --info-bg: #142233;
+  --info-border: #254061;
+
+  --violet: #b698f5;
+  --violet-bg: #211833;
+  --violet-border: #412f66;
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 14px 36px rgba(0, 0, 0, 0.55);
+  --shadow-drawer: -12px 0 40px rgba(0, 0, 0, 0.65);
+}

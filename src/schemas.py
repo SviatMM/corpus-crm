@@ -1,0 +1,169 @@
+"""Pydantic v2 DTO-схеми CORPUS CRM (синхронізовані з chk_crm_* у schema.sql)."""
+
+from datetime import datetime
+from decimal import Decimal
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+CustomerTier = Literal["standard", "vip"]
+CustomerSegment = Literal["new", "active", "vip", "at_risk"]
+TicketCategory = Literal["order", "delivery", "sizing", "payment", "return", "other"]
+TicketPriority = Literal["low", "normal", "high", "urgent"]
+TicketStatus = Literal["open", "in_progress", "waiting_customer", "resolved", "closed"]
+
+
+class StrictBaseModel(BaseModel):
+    """Базова схема із забороною зайвих полів (захист від Mass Assignment)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class OperatorLoginRequest(StrictBaseModel):
+    """Запит входу оператора CORPUS CRM за email і паролем."""
+
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=4, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        """Нормалізувати email оператора до нижнього регістру."""
+        clean = value.strip().lower()
+        if "@" not in clean or len(clean) < 5:
+            raise ValueError("Некоректний email оператора")
+        return clean
+
+
+class CustomerUpdateRequest(StrictBaseModel):
+    """Часткове оновлення тегів, сегменту або VIP-рівня клієнта оператором."""
+
+    tier: CustomerTier | None = None
+    segment: CustomerSegment | None = None
+    tags: list[str] | None = Field(default=None, max_length=20)
+
+    @field_validator("tags")
+    @classmethod
+    def clean_tags(cls, value: list[str] | None) -> list[str] | None:
+        """Очистити й дедуплікувати теги клієнта (до 32 символів кожен)."""
+        if value is None:
+            return None
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in value:
+            tag = raw.strip()
+            if not tag:
+                continue
+            if len(tag) > 32:
+                raise ValueError("Довжина тегу не може перевищувати 32 символи")
+            key = tag.lower()
+            if key not in seen:
+                seen.add(key)
+                cleaned.append(tag)
+        return cleaned
+
+
+class CustomerNoteCreateRequest(StrictBaseModel):
+    """Схема створення менеджерської нотатки в 360°-картці клієнта."""
+
+    body: str = Field(min_length=1, max_length=2000)
+    is_pinned: bool = False
+
+    @field_validator("body")
+    @classmethod
+    def strip_body(cls, value: str) -> str:
+        """Перевірити непорожність тексту нотатки."""
+        clean = value.strip()
+        if not clean:
+            raise ValueError("Текст нотатки не може бути порожнім")
+        return clean
+
+
+class TicketUpdateRequest(StrictBaseModel):
+    """Оновлення статусу або пріоритету тікета оператором CRM."""
+
+    status: TicketStatus | None = None
+    priority: TicketPriority | None = None
+    assign_to_me: bool = False
+
+
+class TicketMessageCreateRequest(StrictBaseModel):
+    """Повідомлення у треді тікета підтримки (від клієнта або оператора)."""
+
+    body: str = Field(min_length=1, max_length=3000)
+
+    @field_validator("body")
+    @classmethod
+    def strip_body(cls, value: str) -> str:
+        """Перевірити непорожність тексту відповіді."""
+        clean = value.strip()
+        if not clean:
+            raise ValueError("Повідомлення не може бути порожнім")
+        return clean
+
+
+class InternalBackInStockRequest(StrictBaseModel):
+    """Service-to-service запит підписки клієнта на появу SKU в наявності."""
+
+    external_user_id: int = Field(gt=0)
+    email: str = Field(min_length=5, max_length=254)
+    full_name: str = Field(min_length=1, max_length=200)
+    phone: str | None = Field(default=None, max_length=32)
+    tier: CustomerTier = "standard"
+    variant_id: int = Field(gt=0)
+    sku: str = Field(min_length=1, max_length=64)
+    product_id: int = Field(gt=0)
+    product_name: str = Field(min_length=1, max_length=200)
+    size: str = Field(min_length=1, max_length=40)
+    color: str = Field(min_length=1, max_length=80)
+
+
+class InternalTicketCreateRequest(StrictBaseModel):
+    """Service-to-service запит створення тікета клієнтом із вітрини."""
+
+    external_user_id: int = Field(gt=0)
+    email: str = Field(min_length=5, max_length=254)
+    full_name: str = Field(min_length=1, max_length=200)
+    phone: str | None = Field(default=None, max_length=32)
+    tier: CustomerTier = "standard"
+    external_order_id: int | None = Field(default=None, gt=0)
+    subject: str = Field(min_length=2, max_length=200)
+    category: TicketCategory = "order"
+    message: str = Field(min_length=2, max_length=3000)
+
+    @field_validator("subject", "message")
+    @classmethod
+    def check_non_empty(cls, value: str) -> str:
+        """Очистити й перевірити непорожність теми й повідомлення тікета."""
+        clean = value.strip()
+        if len(clean) < 2:
+            raise ValueError("Поле має містити щонайменше 2 символи")
+        return clean
+
+
+class InternalTicketReplyRequest(StrictBaseModel):
+    """Service-to-service повідомлення клієнта в існуючий власний тікет."""
+
+    external_user_id: int = Field(gt=0)
+    sender_name: str = Field(min_length=1, max_length=160)
+    body: str = Field(min_length=1, max_length=3000)
+
+
+class BackfillCustomerItem(StrictBaseModel):
+    """Знімок одного історичного клієнта для ідемпотентного backfill у CRM."""
+
+    external_user_id: int = Field(gt=0)
+    email: str = Field(min_length=5, max_length=254)
+    full_name: str = Field(min_length=1, max_length=200)
+    phone: str | None = Field(default=None, max_length=32)
+    tier: CustomerTier = "standard"
+    orders_count: int = Field(default=0, ge=0)
+    paid_orders_count: int = Field(default=0, ge=0)
+    lifetime_value: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0.00"))
+    last_order_at: datetime | None = None
+
+
+class BackfillSyncRequest(StrictBaseModel):
+    """Пакетний запит синхронізації клієнтів і LTV із store_db."""
+
+    customers: list[BackfillCustomerItem] = Field(max_length=1000)
