@@ -1,98 +1,18 @@
-/* Комерційні розділи CORPUS CRM (Воронки, B2B, Задачі, Каталог PIM, Довідники) — автопідхоплення API v0.3.0 */
+/* Живі комерційні розділи CORPUS CRM v0.3.0: Воронки, Угоди, B2B, Задачі, PIM RO, Довідники */
 
-import { tryOptionalGet } from "../api.js";
-import { el, formatDate, formatMoney, priorityPill } from "../dom.js";
+import { crmApi } from "../api.js";
+import { el, formatDate, formatMoney, priorityPill, showToast } from "../dom.js";
 import { crmState } from "../state.js";
 
-/* Довідники, вже засіяні в crm_db v0.2.0 — відображаються у прев'ю до запуску REST API v0.3.0 */
-const SEEDED_PIPELINES_SCHEMA = [
-  {
-    code: "vip_styling",
-    name: "VIP Concierge & Styling",
-    pipeline_type: "b2c_vip",
-    stages: [
-      { code: "inquiry", name: "Запит клієнта", stage_type: "open", win_probability: 20, sla_hours: 4, color_hex: "#64748b" },
-      { code: "curation", name: "Підбір капсули", stage_type: "open", win_probability: 45, sla_hours: 24, color_hex: "#3b82f6" },
-      { code: "fitting", name: "Примірка / Бронь", stage_type: "open", win_probability: 75, sla_hours: 48, color_hex: "#8b5cf6" },
-      { code: "won", name: "Оплачено", stage_type: "won", win_probability: 100, sla_hours: null, color_hex: "#16a34a" },
-      { code: "lost", name: "Відкладено", stage_type: "lost", win_probability: 0, sla_hours: null, color_hex: "#dc2626" },
-    ],
-  },
-  {
-    code: "b2b_wholesale",
-    name: "B2B Showrooms & Wholesale",
-    pipeline_type: "b2b_wholesale",
-    stages: [
-      { code: "lead", name: "Новий B2B-лід", stage_type: "open", win_probability: 15, sla_hours: 12, color_hex: "#64748b" },
-      { code: "qualification", name: "Кваліфікація шоуруму", stage_type: "open", win_probability: 35, sla_hours: 24, color_hex: "#0ea5e9" },
-      { code: "samples_sent", name: "Семпли / Лайншит", stage_type: "open", win_probability: 60, sla_hours: 72, color_hex: "#f59e0b" },
-      { code: "contract", name: "Контракт", stage_type: "open", win_probability: 85, sla_hours: 48, color_hex: "#8b5cf6" },
-      { code: "won", name: "Підписано", stage_type: "won", win_probability: 100, sla_hours: null, color_hex: "#16a34a" },
-      { code: "lost", name: "Втрачено", stage_type: "lost", win_probability: 0, sla_hours: null, color_hex: "#dc2626" },
-    ],
-  },
-  {
-    code: "preorder_drop",
-    name: "Pre-Order LOT 005",
-    pipeline_type: "preorder",
-    stages: [
-      { code: "waitlist", name: "Лист очікування", stage_type: "open", win_probability: 25, sla_hours: 24, color_hex: "#64748b" },
-      { code: "size_confirmed", name: "Розмір підтверджено", stage_type: "open", win_probability: 60, sla_hours: 24, color_hex: "#3b82f6" },
-      { code: "deposit_paid", name: "Передоплата внесена", stage_type: "open", win_probability: 90, sla_hours: 48, color_hex: "#8b5cf6" },
-      { code: "won", name: "Видано з дропу", stage_type: "won", win_probability: 100, sla_hours: null, color_hex: "#16a34a" },
-      { code: "lost", name: "Скасовано бронь", stage_type: "lost", win_probability: 0, sla_hours: null, color_hex: "#dc2626" },
-    ],
-  },
-];
+/* --- 1. ВОРОНКИ Й УГОДИ (КАНБАН + ПОЗИЦІЇ SKU + АУДИТ ЕТАПІВ) --- */
 
-const SEEDED_META_SCHEMA = {
-  teams: [
-    { code: "vip_concierge", name: "VIP Concierge & Styling", description: "Персональний супровід VIP-клієнтів, примірки й приватні дропи" },
-    { code: "customer_support", name: "Customer Support", description: "Обробка тікетів, доставки, повернень і Back-in-Stock сповіщень" },
-    { code: "b2b_showrooms", name: "B2B Showrooms & Wholesale", description: "Партнерства з шоурумами, концепт-сторами та стилістами" },
-  ],
-  roles: [
-    { code: "admin", title: "CRM Адміністратор", perms: "Усі права · воронки · угоди · ескалація · PII" },
-    { code: "sales_lead", title: "Керівник продажів", perms: "Воронки · угоди · ескалація · PII" },
-    { code: "manager", title: "Менеджер клієнтів", perms: "Клієнти · B2B · угоди · задачі" },
-    { code: "support", title: "Оператор підтримки", perms: "Тікети · Back-in-Stock · комунікації" },
-    { code: "analyst", title: "CRM Аналітик", perms: "Read-only воронки, конверсія та LTV" },
-  ],
-  tags: [
-    { slug: "vip-client", name: "VIP Client", category: "vip", color_hex: "#7c3aed" },
-    { slug: "b2b-showroom", name: "B2B Showroom", category: "b2b", color_hex: "#0284c7" },
-    { slug: "outerwear-fan", name: "Outerwear Fan", category: "interest", color_hex: "#0f766e" },
-    { slug: "repeat-buyer", name: "Repeat Buyer", category: "segment", color_hex: "#16a34a" },
-    { slug: "at-risk", name: "At Risk", category: "risk", color_hex: "#dc2626" },
-  ],
-  templates: [
-    { template_key: "vip_welcome", channel: "email", name: "Вітання в клубі CORPUS TERRAE VIP" },
-    { template_key: "back_in_stock", channel: "email", name: "Товар знову в наявності (Back-in-Stock)" },
-    { template_key: "ticket_reply", channel: "in_app", name: "Відповідь оператора в тікеті підтримки" },
-    { template_key: "deal_followup", channel: "email", name: "Супровід персональної угоди / примірки" },
-  ],
-};
-
-function releasePendingBanner(endpointSpec, tablesSpec) {
-  return el("div", { className: "phase-banner" }, [
-    el("div", { className: "phase-banner__text" }, [
-      el("strong", { text: "Реліз corpus-crm v0.3.0 · Схема БД готова в v0.2.0. " }),
-      `Таблиці (${tablesSpec}) вже мігровано й засіяно в crm_db. Щойно бекенд відкриє ${endpointSpec}, екран автоматично перемкнеться на живі CRUD-дані.`,
-    ]),
-    el("span", { className: "pill pill--violet", text: "API · v0.3.0" }),
-  ]);
-}
-
-/* 1. Воронки й Угоди (Канбан продажів CORPUS CRM) */
 export async function renderDealsView(container, ctx) {
   const [pipesRes, dealsRes] = await Promise.all([
-    tryOptionalGet("/api/v1/crm/pipelines"),
-    tryOptionalGet("/api/v1/crm/deals"),
+    crmApi.listPipelines(),
+    crmApi.listDeals(),
   ]);
-
-  const isLive = pipesRes.live && dealsRes.live;
-  const pipelines = isLive ? pipesRes.data.pipelines || [] : SEEDED_PIPELINES_SCHEMA;
-  const deals = isLive ? dealsRes.data.deals || [] : [];
+  const pipelines = pipesRes.pipelines || [];
+  const deals = dealsRes.deals || [];
 
   let activePipe = pipelines.find((p) => p.code === crmState.activePipelineCode);
   if (!activePipe && pipelines.length) {
@@ -107,46 +27,62 @@ export async function renderDealsView(container, ctx) {
       on: {
         change: () => {
           crmState.activePipelineCode = pipeSelect.value;
+          crmState.selectedDealId = null;
           ctx.reloadView();
         },
       },
     },
     pipelines.map((p) =>
       el("option", {
-        text: p.name,
+        text: `${p.name} (${p.open_deals_count})`,
         attrs: { value: p.code, selected: activePipe && p.code === activePipe.code },
       }),
     ),
   );
 
+  const formWrap = el("div", { className: "panel hidden" });
+  const detailWrap = el("div", { className: "panel hidden" });
+
   const createDealBtn = el("button", {
     className: "btn btn--primary btn--sm",
     text: "+ Нова угода",
-    attrs: {
-      type: "button",
-      disabled: !isLive,
-      title: isLive ? "Створити угоду" : "Буде доступно у релізі corpus-crm v0.3.0",
+    attrs: { type: "button" },
+    on: {
+      click: async () => {
+        if (!formWrap.classList.contains("hidden")) {
+          formWrap.classList.add("hidden");
+          return;
+        }
+        await mountCreateDealForm(formWrap, activePipe, ctx);
+        formWrap.classList.remove("hidden");
+      },
     },
   });
+
+  const pipeDeals = deals.filter((d) => !activePipe?.id || d.pipeline_id === activePipe.id);
+  const openSum = pipeDeals
+    .filter((d) => d.status === "open")
+    .reduce((acc, d) => acc + Number(d.amount || 0), 0);
 
   const toolbar = el("div", { className: "toolbar" }, [
     pipeSelect,
     el("span", {
-      className: "pill pill--info",
-      text: activePipe ? `Тип: ${activePipe.pipeline_type} · ${(activePipe.stages || []).length} етапів` : "—",
+      className: "pill pill--info tabular",
+      text: activePipe
+        ? `${activePipe.pipeline_type} · ${(activePipe.stages || []).length} етапів · Відкрито: ${formatMoney(openSum)}`
+        : "—",
     }),
     el("span", { className: "toolbar__spacer" }),
     createDealBtn,
   ]);
 
   const stages = activePipe?.stages || [];
-  const pipeDeals = deals.filter((d) => !activePipe?.id || d.pipeline_id === activePipe.id);
 
   const board = el(
     "div",
     { className: "kanban-board" },
     stages.map((st) => {
-      const stageDeals = pipeDeals.filter((d) => d.stage_id === st.id || d.stage_code === st.code);
+      const stageDeals = pipeDeals.filter((d) => d.stage_id === st.id);
       const stageSum = stageDeals.reduce((acc, d) => acc + Number(d.amount || 0), 0);
 
       return el("div", { className: "kanban-col" }, [
@@ -166,68 +102,422 @@ export async function renderDealsView(container, ctx) {
             st.sla_hours
               ? el("span", { className: "pill pill--warn", text: `SLA ${st.sla_hours}h` })
               : el("span", { className: "pill", text: st.stage_type }),
-            isLive
-              ? el("span", { className: "muted tabular", text: formatMoney(stageSum) })
-              : null,
+            el("span", { className: "muted tabular", text: formatMoney(stageSum) }),
           ]),
         ]),
         el(
           "div",
           { className: "kanban-col__body" },
           stageDeals.length
-            ? stageDeals.map((d) =>
-                el("div", { className: "deal-card" }, [
-                  el("strong", { text: d.title }),
-                  el("div", { className: "muted", text: d.customer_name || "Клієнт" }),
-                  el("div", { className: "badge-row" }, [
-                    el("strong", { className: "tabular", text: formatMoney(d.amount) }),
-                    priorityPill(d.priority),
-                  ]),
-                ]),
-              )
-            : [
-                el("div", {
-                  className: "empty-state",
-                  text: isLive ? "Угод на етапі немає" : "Колонка готова під угоди",
-                }),
-              ],
+            ? stageDeals.map((d) => buildDealCard(d, stages, detailWrap, ctx))
+            : [el("div", { className: "empty-state", text: "Угод на етапі немає" })],
         ),
       ]);
     }),
   );
 
-  container.replaceChildren(
-    isLive
-      ? null
-      : releasePendingBanner(
-          "GET /api/v1/crm/pipelines та GET/POST/PATCH /api/v1/crm/deals",
-          "crm_pipelines, crm_pipeline_stages, crm_deals, crm_deal_items, crm_deal_stage_history",
-        ),
-    toolbar,
-    board,
+  container.replaceChildren(toolbar, formWrap, detailWrap, board);
+
+  if (crmState.selectedDealId) {
+    await mountDealDetailPanel(detailWrap, crmState.selectedDealId, ctx);
+  }
+}
+
+function buildDealCard(deal, stages, detailWrap, ctx) {
+  const stageMover = el(
+    "select",
+    {
+      className: "select",
+      attrs: { "aria-label": "Перенести етап угоди" },
+      on: {
+        change: async () => {
+          const targetId = Number(stageMover.value);
+          if (targetId === deal.stage_id) return;
+          stageMover.disabled = true;
+          try {
+            const res = await crmApi.moveDealStage(deal.id, targetId);
+            const auto = (res.auto_actions_executed || []).join(", ");
+            showToast(
+              auto
+                ? `Етап угоди оновлено (авто-дії: ${auto})`
+                : `Угоду «${deal.title}» перенесено на новий етап`,
+            );
+            await ctx.reloadView();
+          } catch (err) {
+            showToast(err.message);
+            stageMover.disabled = false;
+          }
+        },
+      },
+    },
+    stages.map((s) =>
+      el("option", {
+        text: `→ ${s.name}`,
+        attrs: { value: String(s.id), selected: s.id === deal.stage_id },
+      }),
+    ),
+  );
+
+  const detailBtn = el("button", {
+    className: "btn btn--outline btn--sm",
+    text: `Деталі / SKU (${deal.items_count || 0})`,
+    attrs: { type: "button" },
+    on: {
+      click: async () => {
+        crmState.selectedDealId = deal.id;
+        await mountDealDetailPanel(detailWrap, deal.id, ctx);
+      },
+    },
+  });
+
+  return el("div", { className: "deal-card" }, [
+    el("strong", { text: deal.title }),
+    el("div", {
+      className: "muted",
+      text: `${deal.customer_name}${deal.company_name ? ` · ${deal.company_name}` : ""}`,
+    }),
+    el("div", { className: "badge-row" }, [
+      el("strong", { className: "tabular", text: formatMoney(deal.amount) }),
+      priorityPill(deal.priority),
+    ]),
+    el("div", { className: "form-stack" }, [stageMover, detailBtn]),
+  ]);
+}
+
+async function mountCreateDealForm(formWrap, activePipe, ctx) {
+  const [custRes, compRes] = await Promise.all([
+    crmApi.listCustomers(),
+    crmApi.listCompanies(),
+  ]);
+  const customers = custRes.customers || [];
+  const companies = compRes.companies || [];
+
+  const titleInput = el("input", {
+    className: "input",
+    attrs: { type: "text", placeholder: "Назва угоди (напр. Капсула LOT 004 · Примірка)" },
+  });
+  const custSelect = el(
+    "select",
+    { className: "select" },
+    customers.map((c) =>
+      el("option", { text: `${c.full_name} (${c.email})`, attrs: { value: String(c.id) } }),
+    ),
+  );
+  const compSelect = el(
+    "select",
+    { className: "select" },
+    [
+      el("option", { text: "Без B2B-компанії (B2C)", attrs: { value: "" } }),
+      ...companies.map((c) =>
+        el("option", { text: `${c.name} (${c.city || c.company_type})`, attrs: { value: String(c.id) } }),
+      ),
+    ],
+  );
+  const amountInput = el("input", {
+    className: "input",
+    attrs: { type: "number", min: "0", step: "0.01", value: "0", placeholder: "Сума UAH" },
+  });
+  const prioSelect = el(
+    "select",
+    { className: "select" },
+    ["low", "normal", "high", "urgent"].map((p) =>
+      el("option", { text: `Пріоритет: ${p}`, attrs: { value: p, selected: p === "normal" } }),
+    ),
+  );
+
+  const submitBtn = el("button", {
+    className: "btn btn--primary btn--sm",
+    text: "Створити угоду",
+    attrs: { type: "button" },
+    on: {
+      click: async () => {
+        const title = titleInput.value.trim();
+        if (title.length < 2 || !custSelect.value || !activePipe) {
+          showToast("Вкажіть назву угоди та клієнта");
+          return;
+        }
+        submitBtn.disabled = true;
+        try {
+          const payload = {
+            pipeline_id: activePipe.id,
+            customer_id: Number(custSelect.value),
+            company_id: compSelect.value ? Number(compSelect.value) : null,
+            title,
+            amount: String(Number(amountInput.value || 0).toFixed(2)),
+            priority: prioSelect.value,
+          };
+          const res = await crmApi.createDeal(payload);
+          const auto = (res.auto_actions_executed || []).join(", ");
+          showToast(
+            auto ? `Угоду створено (авто-дії: ${auto})` : "Нову угоду створено",
+          );
+          await ctx.reloadView();
+        } catch (err) {
+          showToast(err.message);
+          submitBtn.disabled = false;
+        }
+      },
+    },
+  });
+
+  const cancelBtn = el("button", {
+    className: "btn btn--ghost btn--sm",
+    text: "Скасувати",
+    attrs: { type: "button" },
+    on: { click: () => formWrap.classList.add("hidden") },
+  });
+
+  formWrap.replaceChildren(
+    el("div", { className: "form-stack" }, [
+      el("h3", {
+        className: "section-heading",
+        text: `Нова угода у воронці «${activePipe ? activePipe.name : "CRM"}»`,
+      }),
+      el("div", { className: "toolbar" }, [titleInput, custSelect, compSelect, amountInput, prioSelect]),
+      el("div", { className: "badge-row" }, [submitBtn, cancelBtn]),
+    ]),
   );
 }
 
-/* 2. B2B Компанії (Шоуруми, Концепт-стори, Стилісти) */
-export async function renderCompaniesView(container) {
-  const res = await tryOptionalGet("/api/v1/crm/companies");
-  const isLive = res.live;
-  const companies = isLive ? res.data.companies || [] : [];
+async function mountDealDetailPanel(detailWrap, dealId, ctx) {
+  detailWrap.classList.remove("hidden");
+  detailWrap.replaceChildren(el("p", { className: "muted", text: "Завантаження картки угоди..." }));
+
+  try {
+    const [detail, catRes] = await Promise.all([
+      crmApi.getDeal(dealId),
+      crmApi.listCatalog(),
+    ]);
+    const deal = detail.deal;
+    const items = detail.items || [];
+    const history = detail.history || [];
+    const variants = (catRes.products || []).flatMap((p) =>
+      (p.variants || []).map((v) => ({
+        ...v,
+        label: `${v.sku} · ${p.name} (${v.size}, ${v.color}) · ${formatMoney(v.unit_price)}`,
+      })),
+    );
+
+    const varSelect = el(
+      "select",
+      { className: "select" },
+      variants.length
+        ? variants.map((v) => el("option", { text: v.label, attrs: { value: String(v.id) } }))
+        : [el("option", { text: "RO-каталог порожній (синхронізуйте PIM)", attrs: { value: "" } })],
+    );
+    const qtyInput = el("input", {
+      className: "input",
+      attrs: { type: "number", min: "1", max: "500", value: "1", style: "max-width:84px" },
+    });
+    const discInput = el("input", {
+      className: "input",
+      attrs: { type: "number", min: "0", max: "100", step: "0.5", value: "0", style: "max-width:96px", title: "Знижка %" },
+    });
+    const addItemBtn = el("button", {
+      className: "btn btn--primary btn--sm",
+      text: "+ Додати SKU",
+      attrs: { type: "button", disabled: !variants.length },
+      on: {
+        click: async () => {
+          if (!varSelect.value) return;
+          addItemBtn.disabled = true;
+          try {
+            await crmApi.addDealItem(deal.id, {
+              crm_variant_id: Number(varSelect.value),
+              quantity: Math.max(1, Number(qtyInput.value || 1)),
+              discount_percent: String(Number(discInput.value || 0).toFixed(2)),
+            });
+            showToast("SKU додано в угоду, суму перераховано");
+            await ctx.reloadView();
+          } catch (err) {
+            showToast(err.message);
+            addItemBtn.disabled = false;
+          }
+        },
+      },
+    });
+
+    const closeBtn = el("button", {
+      className: "btn btn--ghost btn--sm",
+      text: "Закрити ✕",
+      attrs: { type: "button" },
+      on: {
+        click: () => {
+          crmState.selectedDealId = null;
+          detailWrap.classList.add("hidden");
+        },
+      },
+    });
+
+    detailWrap.replaceChildren(
+      el("div", { className: "form-stack" }, [
+        el("div", { className: "panel-head" }, [
+          el("div", {}, [
+            el("strong", { text: `Угода #${deal.id} · ${deal.title}` }),
+            el("div", {
+              className: "muted",
+              text: `${deal.customer_name} · Етап: ${deal.stage_name} · Сума: ${formatMoney(deal.amount)}`,
+            }),
+          ]),
+          closeBtn,
+        ]),
+        el("div", { className: "toolbar" }, [varSelect, qtyInput, discInput, addItemBtn]),
+        items.length
+          ? el(
+              "div",
+              { className: "mini-list" },
+              items.map((it) =>
+                el("div", { className: "mini-row" }, [
+                  el("div", {}, [
+                    el("strong", { text: `${it.product_name} × ${it.quantity}` }),
+                    el("div", {
+                      className: "muted mono",
+                      text: `${it.sku_snapshot} · ${formatMoney(it.unit_price)} · знижка ${it.discount_percent}%`,
+                    }),
+                  ]),
+                  el("div", { className: "badge-row" }, [
+                    el("strong", { className: "tabular", text: formatMoney(it.line_total) }),
+                    el("button", {
+                      className: "btn btn--ghost btn--sm",
+                      text: "✕",
+                      attrs: { type: "button", title: "Видалити позицію" },
+                      on: {
+                        click: async () => {
+                          await crmApi.deleteDealItem(deal.id, it.id);
+                          showToast("Позицію видалено");
+                          await ctx.reloadView();
+                        },
+                      },
+                    }),
+                  ]),
+                ]),
+              ),
+            )
+          : el("div", { className: "muted", text: "Товарних позицій у цій угоді поки немає." }),
+        el("h4", { className: "section-heading", text: `Історія переходів (${history.length})` }),
+        el(
+          "div",
+          { className: "mini-list" },
+          history.slice(0, 6).map((h) =>
+            el("div", { className: "mini-row" }, [
+              el("span", {
+                text: `${h.from_stage_name || "Старт"} → ${h.to_stage_name}${h.note ? ` (${h.note})` : ""}`,
+              }),
+              el("span", { className: "muted tabular", text: `${h.operator_name} · ${formatDate(h.changed_at)}` }),
+            ]),
+          ),
+        ),
+      ]),
+    );
+  } catch (err) {
+    detailWrap.replaceChildren(
+      el("div", { className: "alert-error", text: err.message || "Помилка завантаження угоди" }),
+    );
+  }
+}
+
+/* --- 2. B2B КОМПАНІЇ (ШОУРУМИ, КОНЦЕПТ-СТОРИ, СТИЛІСТИ) --- */
+
+export async function renderCompaniesView(container, ctx) {
+  const res = await crmApi.listCompanies({ q: crmState.companyQuery });
+  const companies = res.companies || [];
+
+  const searchInput = el("input", {
+    className: "input",
+    attrs: {
+      type: "search",
+      placeholder: "Пошук компанії за назвою, містом або ЄДРПОУ...",
+      value: crmState.companyQuery,
+    },
+    on: {
+      keydown: (e) => {
+        if (e.key === "Enter") {
+          crmState.companyQuery = searchInput.value;
+          ctx.reloadView();
+        }
+      },
+    },
+  });
+
+  const formWrap = el("div", { className: "panel hidden" });
+  const nameIn = el("input", { className: "input", attrs: { placeholder: "Назва шоуруму / компанії *" } });
+  const typeSel = el(
+    "select",
+    { className: "select" },
+    ["showroom", "concept_store", "corporate", "media_stylist", "partner"].map((t) =>
+      el("option", { text: t, attrs: { value: t } }),
+    ),
+  );
+  const cityIn = el("input", { className: "input", attrs: { placeholder: "Місто (напр. Київ)" } });
+  const taxIn = el("input", { className: "input", attrs: { placeholder: "ЄДРПОУ / ІПН (опційно)" } });
+  const emailIn = el("input", { className: "input", attrs: { type: "email", placeholder: "Email" } });
+  const phoneIn = el("input", { className: "input", attrs: { placeholder: "Телефон" } });
+
+  const saveCompBtn = el("button", {
+    className: "btn btn--primary btn--sm",
+    text: "Зберегти компанію",
+    attrs: { type: "button" },
+    on: {
+      click: async () => {
+        if (nameIn.value.trim().length < 2) {
+          showToast("Введіть назву компанії (мін. 2 символи)");
+          return;
+        }
+        saveCompBtn.disabled = true;
+        try {
+          await crmApi.createCompany({
+            name: nameIn.value.trim(),
+            company_type: typeSel.value,
+            city: cityIn.value.trim(),
+            tax_id: taxIn.value.trim() || null,
+            email: emailIn.value.trim() || null,
+            phone: phoneIn.value.trim() || null,
+          });
+          showToast("B2B-компанію створено");
+          await ctx.reloadView();
+        } catch (err) {
+          showToast(err.message);
+          saveCompBtn.disabled = false;
+        }
+      },
+    },
+  });
+
+  formWrap.replaceChildren(
+    el("div", { className: "form-stack" }, [
+      el("h3", { className: "section-heading", text: "Нова B2B-компанія" }),
+      el("div", { className: "toolbar" }, [nameIn, typeSel, cityIn, taxIn, emailIn, phoneIn]),
+      el("div", { className: "badge-row" }, [
+        saveCompBtn,
+        el("button", {
+          className: "btn btn--ghost btn--sm",
+          text: "Скасувати",
+          attrs: { type: "button" },
+          on: { click: () => formWrap.classList.add("hidden") },
+        }),
+      ]),
+    ]),
+  );
 
   const toolbar = el("div", { className: "toolbar" }, [
-    el("span", {
-      className: "pill pill--info",
-      text: "Типи: showroom · concept_store · corporate · media_stylist · partner",
+    searchInput,
+    el("button", {
+      className: "btn btn--outline btn--sm",
+      text: "Знайти",
+      attrs: { type: "button" },
+      on: {
+        click: () => {
+          crmState.companyQuery = searchInput.value;
+          ctx.reloadView();
+        },
+      },
     }),
     el("span", { className: "toolbar__spacer" }),
     el("button", {
       className: "btn btn--primary btn--sm",
       text: "+ Нова B2B компанія",
-      attrs: {
-        type: "button",
-        disabled: !isLive,
-        title: isLive ? "Додати компанію" : "Буде доступно у релізі corpus-crm v0.3.0",
-      },
+      attrs: { type: "button" },
+      on: { click: () => formWrap.classList.toggle("hidden") },
     }),
   ]);
 
@@ -239,6 +529,7 @@ export async function renderCompaniesView(container) {
               el("th", { text: "Компанія" }),
               el("th", { text: "Тип" }),
               el("th", { text: "Місто / Контакт" }),
+              el("th", { text: "Контакти / Угоди" }),
               el("th", { text: "Статус" }),
               el("th", { text: "LTV" }),
             ]),
@@ -246,51 +537,180 @@ export async function renderCompaniesView(container) {
           el(
             "tbody",
             {},
-            companies.map((comp) =>
-              el("tr", {}, [
-                el("td", {}, [el("strong", { text: comp.name })]),
+            companies.map((comp) => {
+              const stSel = el(
+                "select",
+                {
+                  className: "select",
+                  on: {
+                    change: async () => {
+                      try {
+                        await crmApi.updateCompany(comp.id, { status: stSel.value });
+                        showToast(`Статус «${comp.name}» оновлено`);
+                      } catch (err) {
+                        showToast(err.message);
+                        await ctx.reloadView();
+                      }
+                    },
+                  },
+                },
+                ["prospect", "active", "paused", "inactive"].map((s) =>
+                  el("option", { text: s, attrs: { value: s, selected: comp.status === s } }),
+                ),
+              );
+
+              return el("tr", {}, [
+                el("td", {}, [
+                  el("strong", { text: comp.name }),
+                  comp.tax_id
+                    ? el("div", { className: "muted mono", text: `ID: ${comp.tax_id}` })
+                    : null,
+                ]),
                 el("td", {}, [el("span", { className: "pill", text: comp.company_type })]),
                 el("td", { text: `${comp.city || "—"} · ${comp.email || comp.phone || "—"}` }),
-                el("td", {}, [el("span", { className: "pill pill--ok", text: comp.status })]),
+                el("td", {
+                  className: "tabular",
+                  text: `${comp.contacts_count} конт. / ${comp.open_deals_count} угод`,
+                }),
+                el("td", {}, [stSel]),
                 el("td", { className: "tabular", text: formatMoney(comp.lifetime_value) }),
-              ]),
-            ),
+              ]);
+            }),
           ),
         ]),
       ])
     : el("div", {
         className: "empty-state",
-        text: isLive
-          ? "B2B-компаній поки немає."
-          : "Таблиця crm_companies готова (унікальний tax_id, owner_operator_id, LTV). Тут відображатимуться шоуруми, концепт-стори та оптові партнери CORPUS TERRAE.",
+        text: "B2B-компаній поки немає. Натисніть «+ Нова B2B компанія», щоб додати шоурум або концепт-стор.",
       });
 
-  container.replaceChildren(
-    isLive ? null : releasePendingBanner("GET/POST/PATCH /api/v1/crm/companies", "crm_companies"),
-    el("div", { className: "panel" }, [toolbar, body]),
-  );
+  container.replaceChildren(formWrap, el("div", { className: "panel" }, [toolbar, body]));
 }
 
-/* 3. Задачі та Ескалація SLA */
-export async function renderTasksView(container) {
-  const res = await tryOptionalGet("/api/v1/crm/tasks");
-  const isLive = res.live;
-  const tasks = isLive ? res.data.tasks || [] : [];
+/* --- 3. ЗАДАЧІ ТА ЕСКАЛАЦІЯ SLA --- */
+
+export async function renderTasksView(container, ctx) {
+  const onlyOverdue = crmState.taskFilter === "overdue_only";
+  const statusFilter = onlyOverdue ? "" : crmState.taskFilter;
+  const res = await crmApi.listTasks({ status: statusFilter, onlyOverdue });
+  const tasks = res.tasks || [];
+
+  const filterSel = el(
+    "select",
+    {
+      className: "select",
+      on: {
+        change: () => {
+          crmState.taskFilter = filterSel.value;
+          ctx.reloadView();
+        },
+      },
+    },
+    [
+      ["", "Усі задачі"],
+      ["todo", "До виконання (todo)"],
+      ["in_progress", "У роботі"],
+      ["overdue_only", "Лише прострочені (SLA)"],
+      ["done", "Виконані"],
+    ].map(([val, label]) =>
+      el("option", { text: label, attrs: { value: val, selected: crmState.taskFilter === val } }),
+    ),
+  );
+
+  const escalateBtn = el("button", {
+    className: "btn btn--outline btn--sm",
+    text: "⚡ Ескалувати прострочені",
+    attrs: { type: "button" },
+    on: {
+      click: async () => {
+        escalateBtn.disabled = true;
+        try {
+          const out = await crmApi.escalateOverdueTasks();
+          showToast(`Ескаловано прострочених задач: ${out.escalated_count}`);
+          await ctx.reloadView();
+        } catch (err) {
+          showToast(err.message);
+          escalateBtn.disabled = false;
+        }
+      },
+    },
+  });
+
+  const formWrap = el("div", { className: "panel hidden" });
+  const titleIn = el("input", { className: "input", attrs: { placeholder: "Назва задачі *" } });
+  const typeSel = el(
+    "select",
+    { className: "select" },
+    ["follow_up", "call", "email", "fitting", "b2b_proposal", "escalation", "other"].map((t) =>
+      el("option", { text: t, attrs: { value: t } }),
+    ),
+  );
+  const prioSel = el(
+    "select",
+    { className: "select" },
+    ["low", "normal", "high", "urgent"].map((p) =>
+      el("option", { text: p, attrs: { value: p, selected: p === "normal" } }),
+    ),
+  );
+  const defaultDue = new Date(Date.now() + 24 * 3600 * 1000).toISOString().slice(0, 16);
+  const dueIn = el("input", {
+    className: "input",
+    attrs: { type: "datetime-local", value: defaultDue },
+  });
+
+  const saveTaskBtn = el("button", {
+    className: "btn btn--primary btn--sm",
+    text: "Створити задачу",
+    attrs: { type: "button" },
+    on: {
+      click: async () => {
+        if (titleIn.value.trim().length < 2 || !dueIn.value) {
+          showToast("Вкажіть назву задачі та дедлайн");
+          return;
+        }
+        saveTaskBtn.disabled = true;
+        try {
+          await crmApi.createTask({
+            title: titleIn.value.trim(),
+            task_type: typeSel.value,
+            priority: prioSel.value,
+            due_at: new Date(dueIn.value).toISOString(),
+          });
+          showToast("Задачу створено");
+          await ctx.reloadView();
+        } catch (err) {
+          showToast(err.message);
+          saveTaskBtn.disabled = false;
+        }
+      },
+    },
+  });
+
+  formWrap.replaceChildren(
+    el("div", { className: "form-stack" }, [
+      el("h3", { className: "section-heading", text: "Нова задача оператора" }),
+      el("div", { className: "toolbar" }, [titleIn, typeSel, prioSel, dueIn]),
+      el("div", { className: "badge-row" }, [
+        saveTaskBtn,
+        el("button", {
+          className: "btn btn--ghost btn--sm",
+          text: "Скасувати",
+          attrs: { type: "button" },
+          on: { click: () => formWrap.classList.add("hidden") },
+        }),
+      ]),
+    ]),
+  );
 
   const toolbar = el("div", { className: "toolbar" }, [
-    el("span", {
-      className: "pill pill--warn",
-      text: "Авто-ескалація: due_at + reminder_at -> escalate_to_operator_id",
-    }),
+    filterSel,
+    escalateBtn,
     el("span", { className: "toolbar__spacer" }),
     el("button", {
       className: "btn btn--primary btn--sm",
       text: "+ Нова задача",
-      attrs: {
-        type: "button",
-        disabled: !isLive,
-        title: isLive ? "Створити задачу" : "Буде доступно у релізі corpus-crm v0.3.0",
-      },
+      attrs: { type: "button" },
+      on: { click: () => formWrap.classList.toggle("hidden") },
     }),
   ]);
 
@@ -304,6 +724,7 @@ export async function renderTasksView(container) {
               el("th", { text: "Виконавець" }),
               el("th", { text: "Дедлайн (due_at)" }),
               el("th", { text: "Статус" }),
+              el("th", { text: "Дія" }),
             ]),
           ]),
           el(
@@ -311,7 +732,15 @@ export async function renderTasksView(container) {
             {},
             tasks.map((task) =>
               el("tr", {}, [
-                el("td", {}, [el("strong", { text: task.title })]),
+                el("td", {}, [
+                  el("strong", { text: task.title }),
+                  task.customer_name || task.deal_title
+                    ? el("div", {
+                        className: "muted",
+                        text: [task.customer_name, task.deal_title].filter(Boolean).join(" · "),
+                      })
+                    : null,
+                ]),
                 el("td", {}, [
                   el("div", { className: "badge-row" }, [
                     el("span", { className: "pill", text: task.task_type }),
@@ -319,8 +748,39 @@ export async function renderTasksView(container) {
                   ]),
                 ]),
                 el("td", { text: task.assignee_name || `#${task.assigned_operator_id}` }),
-                el("td", { className: "tabular", text: formatDate(task.due_at) }),
-                el("td", {}, [el("span", { className: "pill", text: task.status })]),
+                el("td", { className: "tabular" }, [
+                  el("span", { text: formatDate(task.due_at) }),
+                  task.is_overdue
+                    ? el("span", { className: "pill pill--danger", text: "OVERDUE" })
+                    : null,
+                ]),
+                el("td", {}, [
+                  el("span", {
+                    className:
+                      task.status === "done"
+                        ? "pill pill--ok"
+                        : task.status === "overdue"
+                          ? "pill pill--danger"
+                          : "pill",
+                    text: task.status,
+                  }),
+                ]),
+                el("td", {}, [
+                  task.status !== "done"
+                    ? el("button", {
+                        className: "btn btn--outline btn--sm",
+                        text: "✓ Виконати",
+                        attrs: { type: "button" },
+                        on: {
+                          click: async () => {
+                            await crmApi.updateTask(task.id, { status: "done" });
+                            showToast("Задачу виконано");
+                            await ctx.reloadView();
+                          },
+                        },
+                      })
+                    : el("span", { className: "muted", text: formatDate(task.completed_at) }),
+                ]),
               ]),
             ),
           ),
@@ -328,22 +788,54 @@ export async function renderTasksView(container) {
       ])
     : el("div", {
         className: "empty-state",
-        text: isLive
-          ? "Активних задач зараз немає."
-          : "Таблиця crm_tasks + partial index idx_crm_tasks_overdue_escalation готові в crm_db. У v0.3.0 тут з'явиться черга дзвінків, примірок і прострочених ескалацій.",
+        text: "Задач за цим фільтром немає. Вони створюються вручну або автоматично при переходах угод по етапах.",
       });
 
-  container.replaceChildren(
-    isLive ? null : releasePendingBanner("GET/POST/PATCH /api/v1/crm/tasks", "crm_tasks, crm_activities"),
-    el("div", { className: "panel" }, [toolbar, body]),
-  );
+  container.replaceChildren(formWrap, el("div", { className: "panel" }, [toolbar, body]));
 }
 
-/* 4. Read-Only проєкція каталогу PIM у CRM */
-export async function renderCatalogView(container) {
-  const res = await tryOptionalGet("/api/v1/crm/catalog");
-  const isLive = res.live;
-  const products = isLive ? res.data.products || [] : [];
+/* --- 4. READ-ONLY ПРОЄКЦІЯ КАТАЛОГУ PIM У CRM --- */
+
+export async function renderCatalogView(container, ctx) {
+  const res = await crmApi.listCatalog({ q: crmState.catalogQuery });
+  const products = res.products || [];
+
+  const searchInput = el("input", {
+    className: "input",
+    attrs: {
+      type: "search",
+      placeholder: "Пошук по назві, категорії або SKU...",
+      value: crmState.catalogQuery,
+    },
+    on: {
+      keydown: (e) => {
+        if (e.key === "Enter") {
+          crmState.catalogQuery = searchInput.value;
+          ctx.reloadView();
+        }
+      },
+    },
+  });
+
+  const totalVariants = products.reduce((acc, p) => acc + (p.variants || []).length, 0);
+  const toolbar = el("div", { className: "toolbar" }, [
+    searchInput,
+    el("button", {
+      className: "btn btn--outline btn--sm",
+      text: "Знайти",
+      attrs: { type: "button" },
+      on: {
+        click: () => {
+          crmState.catalogQuery = searchInput.value;
+          ctx.reloadView();
+        },
+      },
+    }),
+    el("span", {
+      className: "pill pill--info toolbar__spacer tabular",
+      text: `Read-Only знімок PIM: ${products.length} моделей · ${totalVariants} SKU`,
+    }),
+  ]);
 
   const body = products.length
     ? el(
@@ -357,33 +849,34 @@ export async function renderCatalogView(container) {
             ]),
             el("strong", { text: p.name }),
             el("div", { className: "muted", text: `${p.category_name} · ${p.brand}` }),
-            el("div", {
-              className: "muted tabular",
-              text: `SKU варіантів: ${(p.variants || []).length}`,
-            }),
+            el(
+              "div",
+              { className: "mini-list" },
+              (p.variants || []).slice(0, 6).map((v) =>
+                el("div", { className: "mini-row" }, [
+                  el("span", { className: "mono", text: `${v.sku} (${v.size})` }),
+                  el("span", {
+                    className: "tabular muted",
+                    text: `${formatMoney(v.unit_price)} · ${v.total_available_qty} шт`,
+                  }),
+                ]),
+              ),
+            ),
           ]),
         ),
       )
     : el("div", {
         className: "empty-state",
-        text: isLive
-          ? "Read-Only проєкція каталогу ще не синхронізована."
-          : "Таблиці crm_catalog_products і crm_catalog_variants готові (Read Model без редагування PIM у CRM). Після синхронізації у v0.3.0 оператори зможуть додавати SKU прямо в позиції угод crm_deal_items.",
+        text: "Read-Only проєкція каталогу порожня. Виконайте синхронізацію POST /api/v1/sync/catalog із corpus-store.",
       });
 
-  container.replaceChildren(
-    isLive
-      ? null
-      : releasePendingBanner("GET /api/v1/crm/catalog та POST /api/v1/sync/catalog", "crm_catalog_products, crm_catalog_variants"),
-    el("div", { className: "panel" }, [body]),
-  );
+  container.replaceChildren(el("div", { className: "panel" }, [toolbar, body]));
 }
 
-/* 5. Довідники CRM: Команди, Ролі (3NF), Теги (3NF) і Шаблони повідомлень */
+/* --- 5. ДОВІДНИКИ CRM: КОМАНДИ, РОЛІ 3NF, ТЕГИ 3NF І ШАБЛОНИ --- */
+
 export async function renderSettingsView(container, ctx) {
-  const res = await tryOptionalGet("/api/v1/crm/meta");
-  const isLive = res.live;
-  const meta = isLive ? res.data : SEEDED_META_SCHEMA;
+  const meta = await crmApi.getMeta();
 
   const tabs = [
     ["teams", `Команди (${(meta.teams || []).length})`],
@@ -412,55 +905,111 @@ export async function renderSettingsView(container, ctx) {
 
   let content;
   if (crmState.settingsTab === "teams") {
-    content = el("div", { className: "mini-list" }, (meta.teams || []).map((t) =>
-      el("div", { className: "mini-row" }, [
-        el("div", {}, [
-          el("strong", { text: t.name }),
-          el("div", { className: "muted", text: t.description }),
+    content = el(
+      "div",
+      { className: "mini-list" },
+      (meta.teams || []).map((t) =>
+        el("div", { className: "mini-row" }, [
+          el("div", {}, [
+            el("strong", { text: t.name }),
+            el("div", { className: "muted", text: t.description }),
+          ]),
+          el("div", { className: "badge-row" }, [
+            el("span", { className: "pill tabular", text: `${t.operators_count || 0} оп.` }),
+            el("span", { className: "pill mono", text: t.code }),
+          ]),
         ]),
-        el("span", { className: "pill mono", text: t.code }),
-      ]),
-    ));
+      ),
+    );
   } else if (crmState.settingsTab === "roles") {
-    content = el("div", { className: "mini-list" }, (meta.roles || []).map((r) =>
-      el("div", { className: "mini-row" }, [
-        el("div", {}, [
-          el("strong", { text: r.title }),
-          el("div", { className: "muted", text: r.perms || r.description || "" }),
+    content = el(
+      "div",
+      { className: "mini-list" },
+      (meta.roles || []).map((r) =>
+        el("div", { className: "mini-row" }, [
+          el("div", {}, [
+            el("strong", { text: r.title }),
+            el("div", { className: "muted", text: `${r.description} · ${r.perms}` }),
+          ]),
+          el("span", { className: "pill pill--info mono", text: r.code }),
         ]),
-        el("span", { className: "pill pill--info mono", text: r.code }),
-      ]),
-    ));
+      ),
+    );
   } else if (crmState.settingsTab === "tags") {
-    content = el("div", { className: "mini-list" }, (meta.tags || []).map((tg) =>
-      el("div", { className: "mini-row" }, [
-        el("div", { className: "badge-row" }, [
-          el("span", {
-            className: "kanban-dot",
-            style: { backgroundColor: tg.color_hex || "#6b7280" },
-          }),
-          el("strong", { text: tg.name }),
-          el("span", { className: "muted mono", text: `#${tg.slug}` }),
-        ]),
-        el("span", { className: "pill", text: tg.category }),
-      ]),
-    ));
+    const slugIn = el("input", { className: "input", attrs: { placeholder: "slug (напр. spring-vip)" } });
+    const nameIn = el("input", { className: "input", attrs: { placeholder: "Назва тегу" } });
+    const catSel = el(
+      "select",
+      { className: "select" },
+      ["segment", "interest", "risk", "b2b", "vip", "campaign"].map((c) =>
+        el("option", { text: c, attrs: { value: c } }),
+      ),
+    );
+    const addTagBtn = el("button", {
+      className: "btn btn--primary btn--sm",
+      text: "+ Тег 3NF",
+      attrs: { type: "button" },
+      on: {
+        click: async () => {
+          if (!slugIn.value.trim() || !nameIn.value.trim()) {
+            showToast("Вкажіть slug і назву тегу");
+            return;
+          }
+          addTagBtn.disabled = true;
+          try {
+            await crmApi.createTag({
+              slug: slugIn.value.trim().toLowerCase(),
+              name: nameIn.value.trim(),
+              category: catSel.value,
+            });
+            showToast("Новий 3NF-тег створено");
+            await ctx.reloadView();
+          } catch (err) {
+            showToast(err.message);
+            addTagBtn.disabled = false;
+          }
+        },
+      },
+    });
+
+    content = el("div", { className: "form-stack" }, [
+      el("div", { className: "toolbar" }, [slugIn, nameIn, catSel, addTagBtn]),
+      el(
+        "div",
+        { className: "mini-list" },
+        (meta.tags || []).map((tg) =>
+          el("div", { className: "mini-row" }, [
+            el("div", { className: "badge-row" }, [
+              el("span", {
+                className: "kanban-dot",
+                style: { backgroundColor: tg.color_hex || "#6b7280" },
+              }),
+              el("strong", { text: tg.name }),
+              el("span", { className: "muted mono", text: `#${tg.slug}` }),
+            ]),
+            el("div", { className: "badge-row" }, [
+              el("span", { className: "pill tabular", text: `${tg.usage_count || 0} клієнтів` }),
+              el("span", { className: "pill", text: tg.category }),
+            ]),
+          ]),
+        ),
+      ),
+    ]);
   } else {
-    content = el("div", { className: "mini-list" }, (meta.templates || []).map((tpl) =>
-      el("div", { className: "mini-row" }, [
-        el("div", {}, [
-          el("strong", { text: tpl.name }),
-          el("div", { className: "muted mono", text: tpl.template_key }),
+    content = el(
+      "div",
+      { className: "mini-list" },
+      (meta.templates || []).map((tpl) =>
+        el("div", { className: "mini-row" }, [
+          el("div", {}, [
+            el("strong", { text: tpl.name }),
+            el("div", { className: "muted mono", text: `${tpl.template_key} · ${tpl.subject_template}` }),
+          ]),
+          el("span", { className: "pill pill--ok", text: tpl.channel }),
         ]),
-        el("span", { className: "pill pill--ok", text: tpl.channel }),
-      ]),
-    ));
+      ),
+    );
   }
 
-  container.replaceChildren(
-    isLive
-      ? null
-      : releasePendingBanner("GET /api/v1/crm/meta та CRUD довідників", "crm_teams, crm_roles, crm_tags, crm_message_templates"),
-    el("div", { className: "panel" }, [tabBar, content]),
-  );
+  container.replaceChildren(el("div", { className: "panel" }, [tabBar, content]));
 }

@@ -78,6 +78,10 @@ export const crmState = {
 
   // Комерція й довідники
   activePipelineCode: "vip_styling",
+  selectedDealId: null,
+  companyQuery: "",
+  taskFilter: "",
+  catalogQuery: "",
   settingsTab: "teams",
 };
 

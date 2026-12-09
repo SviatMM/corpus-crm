@@ -281,6 +281,8 @@ export async function openCustomer360Drawer(customerId, ctx) {
   try {
     const data = await crmApi.getCustomer360(customerId);
     const c = data.customer;
+    const deals = data.deals || [];
+    const activities = data.activities || [];
     const notes = data.notes || [];
     const tickets = data.tickets || [];
     const subs = data.subscriptions || [];
@@ -294,7 +296,7 @@ export async function openCustomer360Drawer(customerId, ctx) {
         ["profile", "Профіль і VIP"],
         ["notes", `Нотатки (${notes.length})`],
         ["tickets", `Тікети (${tickets.length})`],
-        ["activity", `Комунікації / BIS (${comms.length + subs.length})`],
+        ["activity", `Timeline (${activities.length + deals.length + comms.length + subs.length})`],
       ];
 
       const subtabBar = el(
@@ -323,7 +325,7 @@ export async function openCustomer360Drawer(customerId, ctx) {
       } else if (crmState.drawerTab === "tickets") {
         tabNode = buildTicketsTab(tickets, ctx);
       } else {
-        tabNode = buildActivityTab(comms, subs);
+        tabNode = buildActivityTab(c, deals, activities, comms, subs, ctx);
       }
 
       body.replaceChildren(subtabBar, tabNode);
@@ -564,8 +566,84 @@ function buildTicketsTab(tickets, ctx) {
   );
 }
 
-function buildActivityTab(comms, subs) {
+function buildActivityTab(c, deals, activities, comms, subs, ctx) {
+  const actType = el(
+    "select",
+    { className: "select" },
+    ["call", "fitting", "meeting", "email"].map((t) =>
+      el("option", { text: t, attrs: { value: t } }),
+    ),
+  );
+  const actSubject = el("input", {
+    className: "input",
+    attrs: { placeholder: "Записати активність (напр. Примірка пальта в Києві)..." },
+  });
+  const addActBtn = el("button", {
+    className: "btn btn--primary btn--sm",
+    text: "+ Записати",
+    attrs: { type: "button" },
+    on: {
+      click: async () => {
+        if (actSubject.value.trim().length < 2) return;
+        addActBtn.disabled = true;
+        try {
+          await crmApi.addCustomerActivity(c.id, {
+            activity_type: actType.value,
+            direction: "outbound",
+            subject: actSubject.value.trim(),
+          });
+          showToast("Активність додано у 360° Timeline");
+          await openCustomer360Drawer(c.id, ctx);
+        } catch (err) {
+          showToast(err.message);
+          addActBtn.disabled = false;
+        }
+      },
+    },
+  });
+
   return el("div", { className: "form-stack" }, [
+    el("div", { className: "panel form-stack" }, [
+      el("h3", { className: "section-heading", text: "Новий запис 360° Timeline" }),
+      el("div", { className: "reply-bar" }, [actType, actSubject, addActBtn]),
+    ]),
+    deals.length
+      ? el("div", {}, [
+          el("h3", { className: "section-heading", text: `Угоди клієнта (${deals.length})` }),
+          el(
+            "div",
+            { className: "mini-list" },
+            deals.map((d) =>
+              el("div", { className: "mini-row" }, [
+                el("div", {}, [
+                  el("strong", { text: d.title }),
+                  el("div", { className: "muted", text: `${d.pipeline_name} · ${d.stage_name}` }),
+                ]),
+                el("strong", { className: "tabular", text: formatMoney(d.amount) }),
+              ]),
+            ),
+          ),
+        ])
+      : null,
+    activities.length
+      ? el("div", {}, [
+          el("h3", { className: "section-heading", text: `Активності (${activities.length})` }),
+          el(
+            "div",
+            { className: "form-stack" },
+            activities.slice(0, 10).map((a) =>
+              el("div", { className: "msg-bubble msg-bubble--operator" }, [
+                el("div", { className: "msg-bubble__meta" }, [
+                  el("span", { text: `${a.activity_type} · ${a.operator_name}` }),
+                  el("span", { text: formatDate(a.occurred_at) }),
+                ]),
+                el("strong", { text: a.subject }),
+                a.details ? el("div", { className: "muted", text: a.details }) : null,
+              ]),
+            ),
+          ),
+        ])
+      : null,
     el("div", {}, [
       el("h3", { className: "section-heading", text: `Підписки Back-in-Stock (${subs.length})` }),
       subs.length

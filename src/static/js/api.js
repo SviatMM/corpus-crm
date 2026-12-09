@@ -129,4 +129,123 @@ export const crmApi = {
   listCommunications() {
     return apiRequest("/api/v1/crm/communications");
   },
+  createCustomer(payload) {
+    return apiRequest("/api/v1/crm/customers", {
+      method: "POST",
+      body: payload,
+    });
+  },
+  addCustomerActivity(customerId, payload) {
+    return apiRequest(`/api/v1/crm/customers/${customerId}/activities`, {
+      method: "POST",
+      body: payload,
+    });
+  },
+  listPipelines() {
+    return apiRequest("/api/v1/crm/pipelines");
+  },
+  createPipeline(payload) {
+    return apiRequest("/api/v1/crm/pipelines", {
+      method: "POST",
+      body: payload,
+    });
+  },
+  listDeals({ pipelineCode = "", status = "" } = {}) {
+    const qs = new URLSearchParams();
+    if (pipelineCode) qs.set("pipeline_code", pipelineCode);
+    if (status) qs.set("status", status);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiRequest(`/api/v1/crm/deals${suffix}`);
+  },
+  getDeal(dealId) {
+    return apiRequest(`/api/v1/crm/deals/${dealId}`);
+  },
+  createDeal(payload) {
+    return apiRequest("/api/v1/crm/deals", {
+      method: "POST",
+      body: payload,
+    });
+  },
+  moveDealStage(dealId, stageId, note = null) {
+    return apiRequest(`/api/v1/crm/deals/${dealId}/stage`, {
+      method: "PATCH",
+      body: { stage_id: Number(stageId), note },
+    });
+  },
+  addDealItem(dealId, payload) {
+    return apiRequest(`/api/v1/crm/deals/${dealId}/items`, {
+      method: "POST",
+      body: payload,
+    });
+  },
+  deleteDealItem(dealId, itemId) {
+    return apiRequest(`/api/v1/crm/deals/${dealId}/items/${itemId}`, {
+      method: "DELETE",
+    });
+  },
+  listCompanies({ q = "", companyType = "", status = "" } = {}) {
+    const qs = new URLSearchParams();
+    if (q.trim()) qs.set("q", q.trim());
+    if (companyType) qs.set("company_type", companyType);
+    if (status) qs.set("status", status);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiRequest(`/api/v1/crm/companies${suffix}`);
+  },
+  createCompany(payload) {
+    return apiRequest("/api/v1/crm/companies", {
+      method: "POST",
+      body: payload,
+    });
+  },
+  updateCompany(companyId, payload) {
+    return apiRequest(`/api/v1/crm/companies/${companyId}`, {
+      method: "PATCH",
+      body: payload,
+    });
+  },
+  listTasks({ status = "", onlyOverdue = false } = {}) {
+    const qs = new URLSearchParams();
+    if (status) qs.set("status", status);
+    if (onlyOverdue) qs.set("only_overdue", "true");
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiRequest(`/api/v1/crm/tasks${suffix}`);
+  },
+  createTask(payload) {
+    return apiRequest("/api/v1/crm/tasks", {
+      method: "POST",
+      body: payload,
+    });
+  },
+  updateTask(taskId, payload) {
+    return apiRequest(`/api/v1/crm/tasks/${taskId}`, {
+      method: "PATCH",
+      body: payload,
+    });
+  },
+  escalateOverdueTasks() {
+    return apiRequest("/api/v1/crm/tasks/escalate-overdue", {
+      method: "POST",
+    });
+  },
+  listCatalog({ q = "", collectionCode = "" } = {}) {
+    const qs = new URLSearchParams();
+    if (q.trim()) qs.set("q", q.trim());
+    if (collectionCode) qs.set("collection_code", collectionCode);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiRequest(`/api/v1/crm/catalog${suffix}`);
+  },
+  getMeta() {
+    return apiRequest("/api/v1/crm/meta");
+  },
+  createTag(payload) {
+    return apiRequest("/api/v1/crm/tags", {
+      method: "POST",
+      body: payload,
+    });
+  },
+  deleteTag(tagId) {
+    return apiRequest(`/api/v1/crm/tags/${tagId}`, {
+      method: "DELETE",
+    });
+  },
 };

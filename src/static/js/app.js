@@ -93,6 +93,10 @@ function updateSidebarBadges(ov) {
   setBadge("nav-count-customers", ov.total_customers);
   setBadge("nav-count-tickets", ov.open_tickets);
   setBadge("nav-count-bis", ov.active_back_in_stock);
+  setBadge("nav-count-deals", ov.open_deals);
+  setBadge("nav-count-companies", ov.companies_count);
+  setBadge("nav-count-tasks", ov.open_tasks);
+  setBadge("nav-count-catalog", ov.catalog_products_count);
 
   const storeLink = document.getElementById("store-back-link");
   if (storeLink && ov.store_public_url && /^https?:\/\//.test(ov.store_public_url)) {
