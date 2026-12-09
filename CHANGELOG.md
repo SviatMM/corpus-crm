@@ -4,6 +4,23 @@
 
 ---
 
+## [0.3.0] — 2026-12-09
+
+### Added
+- **Модульний комерційний бекенд (`src/auth_deps.py`, `src/commerce_schemas.py`, `src/commerce_service.py`, `src/commerce_router.py` — +24 REST-маршрути, разом 42):**
+  - **Воронки й угоди:** `GET/POST /api/v1/crm/pipelines`, `GET/POST /api/v1/crm/deals`, `GET/PATCH /api/v1/crm/deals/{id}`, `PATCH /api/v1/crm/deals/{id}/stage` (захист композитного FK `fk_crm_deals_pipeline_stage`, аудит у `crm_deal_stage_history`, оновлення B2B LTV при `won` та виконання декларативних `auto_actions_json`: авто-задачі `crm_tasks` і шаблонні повідомлення `crm_communications`).
+  - **Позиції угод у `Decimal`:** `POST/DELETE /api/v1/crm/deals/{id}/items` із формулою `calculate_deal_item_total()` (1:1 з `chk_crm_deal_items_total_math`) та автоперерахунком `crm_deals.amount`.
+  - **B2B-компанії та холодні контакти:** `GET/POST/PATCH /api/v1/crm/companies` (захист унікального `tax_id` → `409`) та `POST /api/v1/crm/customers` (підтримка `external_user_id = NULL` для холодних B2B-лідів).
+  - **Задачі, SLA-ескалація та 360° Timeline:** `GET/POST/PATCH /api/v1/crm/tasks`, `POST /api/v1/crm/tasks/escalate-overdue` (використовує `crm_tasks` partial index + RBAC `can_escalate_tasks`), `GET/POST /api/v1/crm/customers/{id}/activities`.
+  - **Read-Only проєкція каталогу PIM:** `POST /api/v1/sync/catalog` (`X-Corpus-Crm-Key`) та `GET /api/v1/crm/catalog` (пакетна вибірка `ANY(%s)` без N+1; синхронізовано 15 моделей / 38 SKU з `corpus-store`).
+  - **3NF-довідники та метадані:** `GET /api/v1/crm/meta` (команди, 5 ролей `crm_roles`, оператори, 3NF-теги з лічильниками, шаблони), `POST/DELETE /api/v1/crm/tags`, `POST/PATCH /api/v1/crm/templates`.
+- **3NF RBAC із `crm_roles`:** `login_operator()` та `authenticate_operator_token()` повертають прапорці прав (`can_manage_pipelines`, `can_manage_deals`, `can_escalate_tasks`, `can_export_pii`, `is_admin`); усі операції запису перевіряються через `require_permission()` (`403`).
+- **Переведення тегів клієнтів на 3NF (`crm_tags` + `crm_customer_tags`):** `update_customer` синхронізує M:N таблицю з автоматичною транслітерацією кирилиці у валідний slug, а `list_customers`/`get_customer_360` пакетно повертають `tag_details` (нуль N+1).
+- **Повний інтерактивний Zero-XSS UI (`src/static/`):** активовано живі CRUD-форми у `commerce.js`, переміщення карток по етапах канбану, панель деталей/SKU угоди, кнопку SLA-ескалації, пошук по RO-каталогу, 360° Timeline у `customers.js` та динамічні бейджі в сайдбарі.
+- **Тестове покриття зросло до 32 `pytest`:** додано `tests/unit/test_crm_commerce.py` та `tests/integration/test_crm_commerce_api.py`.
+
+---
+
 ## [0.2.0] — 2026-12-09
 
 ### Added
