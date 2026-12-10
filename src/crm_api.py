@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Annotated
 
 import psycopg
-from fastapi import Depends, FastAPI, Header, Query, Request
+from fastapi import Cookie, Depends, FastAPI, Header, Query, Request, Response
 from fastapi import Path as FastApiPath
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -16,15 +16,17 @@ from starlette.concurrency import run_in_threadpool
 
 import service
 from auth_deps import (
+    CRM_SESSION_COOKIE_NAME,
     CurrentOperator,
     ServiceAuth,
+    extract_operator_token,
     require_any_permission,
     require_permission,
 )
 from commerce_router import router as commerce_router
 from config import crm_settings
 from crypto import verify_timestamped_signature
-from db import check_crm_db_connection, init_crm_db
+from db import check_crm_db_connection, close_crm_pool, init_crm_db
 from schemas import (
     BackfillSyncRequest,
     CustomerNoteCreateRequest,
@@ -70,18 +72,35 @@ if crm_settings.log_sql:
     )
 
 
+def _docs_urls_for_env(app_env: str) -> dict[str, str | None]:
+    """Вимкнути Swagger/ReDoc/OpenAPI у production-середовищі (M-06)."""
+    if app_env == "production":
+        return {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    return {"docs_url": "/docs", "redoc_url": "/redoc", "openapi_url": "/openapi.json"}
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Підготувати схему crm_db, якщо не вимкнено SKIP_STARTUP_DDL."""
+    """Підготувати схему crm_db у threadpool та коректно закрити пул при зупинці."""
+    # 1. Виносимо синхронний DDL/сидинг у threadpool, щоб не блокувати Event Loop
     if not crm_settings.skip_startup_ddl:
-        init_crm_db()
-    yield
+        await run_in_threadpool(init_crm_db)
+    try:
+        yield
+    finally:
+        # 2. Акуратно закриваємо пул з'єднань PostgreSQL при завершенні процесу
+        await run_in_threadpool(close_crm_pool)
 
+
+_DOCS_CONFIG = _docs_urls_for_env(crm_settings.app_env)
 
 app = FastAPI(
     title="CORPUS CRM · Independent Customer 360, Support & Pipelines Microservice",
     version="0.3.0",
     lifespan=lifespan,
+    docs_url=_DOCS_CONFIG["docs_url"],
+    redoc_url=_DOCS_CONFIG["redoc_url"],
+    openapi_url=_DOCS_CONFIG["openapi_url"],
 )
 
 
@@ -105,6 +124,11 @@ async def crm_security_headers(request: Request, call_next):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    if crm_settings.app_env == "production":
+        response.headers.setdefault(
+            "Strict-Transport-Security",
+            "max-age=31536000; includeSubDomains",
+        )
     csp_policy = _DOCS_CSP if path in _DOCS_PATHS else _CRM_CSP
     response.headers.setdefault("Content-Security-Policy", csp_policy)
     return response
@@ -167,9 +191,33 @@ def health_route() -> JSONResponse:
 
 
 @app.post("/api/v1/auth/login", tags=["auth"])
-def login_route(body: OperatorLoginRequest) -> dict:
-    """Увійти в панель CORPUS CRM під окремим акаунтом оператора."""
-    return service.login_operator(body.email, body.password)
+def login_route(
+    body: OperatorLoginRequest,
+    request: Request,
+    response: Response,
+) -> dict:
+    """Увійти в панель CORPUS CRM, зберегти IP/UA і встановити HttpOnly-кукі."""
+    # 1. Витягуємо метадані клієнта й автентифікуємо оператора із захистом lockout
+    client_ip = request.client.host if request.client else None
+    user_agent = request.headers.get("user-agent")
+    result = service.login_operator(
+        body.email,
+        body.password,
+        ip_address=client_ip,
+        user_agent=user_agent,
+    )
+
+    # 2. Встановлюємо HttpOnly-кукі сесії (Secure у production) паралельно з JSON
+    response.set_cookie(
+        key=CRM_SESSION_COOKIE_NAME,
+        value=result["access_token"],
+        max_age=crm_settings.operator_session_ttl_seconds,
+        httponly=True,
+        samesite="lax",
+        secure=crm_settings.app_env == "production",
+        path="/",
+    )
+    return result
 
 
 @app.get("/api/v1/auth/me", tags=["auth"])
@@ -180,12 +228,27 @@ def me_route(operator: CurrentOperator) -> dict:
 
 @app.post("/api/v1/auth/logout", tags=["auth"])
 def logout_route(
+    response: Response,
     _operator: CurrentOperator,
-    authorization: str = Header(default=""),
+    authorization: str | None = Header(default=None),
+    corpus_crm_session: str | None = Cookie(
+        default=None, alias=CRM_SESSION_COOKIE_NAME
+    ),
 ) -> dict:
-    """Завершити поточну сесію оператора CRM."""
-    token = authorization.removeprefix("Bearer ").strip()
-    return service.logout_operator_token(token)
+    """Завершити поточну сесію оператора CRM та очистити HttpOnly-кукі."""
+    # 1. Витягуємо активний токен (Bearer або HttpOnly-кукі) і відкликаємо сесію
+    token = extract_operator_token(authorization, corpus_crm_session)
+    result = service.logout_operator_token(token)
+
+    # 2. Очищаємо сесійну HttpOnly-кукі у браузері оператора
+    response.delete_cookie(
+        key=CRM_SESSION_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=crm_settings.app_env == "production",
+    )
+    return result
 
 
 @app.post("/api/v1/events", tags=["service-to-service"])

@@ -3,11 +3,13 @@
 from collections.abc import Callable
 from typing import Annotated
 
-from fastapi import Depends, Header
+from fastapi import Cookie, Depends, Header
 
 import service
 from config import crm_settings
 from crypto import verify_service_key
+
+CRM_SESSION_COOKIE_NAME = "corpus_crm_session"
 
 
 def require_service_key(
@@ -18,15 +20,39 @@ def require_service_key(
         raise service.CrmError("Невірний або відсутній X-Corpus-Crm-Key", 401)
 
 
+def extract_operator_token(
+    authorization: str | None = Header(default=None),
+    corpus_crm_session: str | None = Cookie(
+        default=None, alias=CRM_SESSION_COOKIE_NAME
+    ),
+) -> str:
+    """Витягти токен оператора з Bearer-заголовка або HttpOnly-кукі сесії."""
+    # 1. Пріоритетно перевіряємо Authorization: Bearer <token>
+    if authorization is not None:
+        if not authorization.startswith("Bearer "):
+            raise service.CrmError("Потрібна авторизація оператора CORPUS CRM", 401)
+        token = authorization.removeprefix("Bearer ").strip()
+        if not token:
+            raise service.CrmError("Порожній токен авторизації", 401)
+        return token
+
+    # 2. Якщо заголовка немає — приймаємо HttpOnly-кукі corpus_crm_session
+    if corpus_crm_session is not None:
+        cookie_token = corpus_crm_session.strip()
+        if cookie_token:
+            return cookie_token
+
+    raise service.CrmError("Потрібна авторизація оператора CORPUS CRM", 401)
+
+
 def get_current_operator(
     authorization: str | None = Header(default=None),
+    corpus_crm_session: str | None = Cookie(
+        default=None, alias=CRM_SESSION_COOKIE_NAME
+    ),
 ) -> dict:
-    """Перевірити Bearer-токен сесії оператора CORPUS CRM та його 3NF права."""
-    if not authorization or not authorization.startswith("Bearer "):
-        raise service.CrmError("Потрібна авторизація оператора CORPUS CRM", 401)
-    token = authorization.removeprefix("Bearer ").strip()
-    if not token:
-        raise service.CrmError("Порожній токен авторизації", 401)
+    """Перевірити Bearer-токен або HttpOnly-кукі оператора та його 3NF права."""
+    token = extract_operator_token(authorization, corpus_crm_session)
     return service.authenticate_operator_token(token)
 
 

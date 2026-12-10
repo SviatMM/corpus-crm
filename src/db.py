@@ -1,10 +1,17 @@
-"""Підключення до окремої БД crm_db (PostgreSQL 18), DDL-міграції та сидинг."""
+"""Підключення до окремої БД crm_db (PostgreSQL 18), пулінг, DDL та сидинг."""
 
+import atexit
 import json
 import logging
+import os
+import queue
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
+from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
@@ -12,8 +19,20 @@ from psycopg.rows import dict_row
 from config import crm_settings
 from crypto import hash_password
 
+_PsycopgConnectionPool: Any | None
+try:
+    from psycopg_pool import ConnectionPool as _ImportedConnectionPool
+
+    _PsycopgConnectionPool = _ImportedConnectionPool
+except ImportError:
+    _PsycopgConnectionPool = None
+
 sql_logger = logging.getLogger("corpus_crm.sql")
 SCHEMA_PATH = Path(__file__).parent / "schema.sql"
+CRM_DB_OPTIONS = "-c lock_timeout=5000 -c statement_timeout=15000"
+
+_pool_lock = threading.Lock()
+_crm_pool: Any | None = None
 
 SEED_CRM_TEAMS: tuple[tuple[str, str, str], ...] = (
     (
@@ -234,20 +253,190 @@ class CrmTracingCursor(psycopg.Cursor):
         return result
 
 
-def get_crm_connection():
-    """Відкрити з'єднання з окремою базою crm_db (dict_row)."""
-    if crm_settings.log_sql:
-        return psycopg.connect(
-            crm_settings.database_url,
-            row_factory=dict_row,
-            cursor_factory=CrmTracingCursor,
+class _FallbackConnectionPool:
+    """Потокобезпечний LifoQueue-пул psycopg (fallback без psycopg_pool)."""
+
+    def __init__(
+        self,
+        conninfo: str,
+        *,
+        min_size: int = 2,
+        max_size: int = 10,
+        timeout: float = 10.0,
+        kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        """Ініціалізувати резервний пул з'єднань із обмеженням max_size."""
+        # 1. Зберігаємо параметри підключення та межі пулу
+        self._conninfo = conninfo
+        self._min_size = max(1, min_size)
+        self._max_size = max(self._min_size, max_size)
+        self._timeout = max(0.5, float(timeout))
+        self._kwargs = dict(kwargs or {})
+
+        # 2. Створюємо LIFO-чергу простою, семафор слотів та прапорець закриття
+        self._idle: queue.LifoQueue[psycopg.Connection[Any]] = queue.LifoQueue(
+            maxsize=self._max_size
         )
-    return psycopg.connect(crm_settings.database_url, row_factory=dict_row)
+        self._slots = threading.Semaphore(self._max_size)
+        self._state_lock = threading.Lock()
+        self._closed = False
+
+    def _open_connection(self) -> psycopg.Connection[Any]:
+        """Створити нове PostgreSQL-з'єднання із заданими опціями безпеки."""
+        return psycopg.connect(self._conninfo, **self._kwargs)
+
+    def _checkout_connection(self) -> psycopg.Connection[Any]:
+        """Дістати живе з'єднання з LifoQueue або відкрити нове."""
+        while True:
+            try:
+                candidate = self._idle.get_nowait()
+            except queue.Empty:
+                return self._open_connection()
+            if not candidate.closed and not candidate.broken:
+                return candidate
+            with suppress(psycopg.Error):
+                candidate.close()
+
+    def _checkin_connection(self, conn: psycopg.Connection[Any]) -> None:
+        """Повернути здорове з'єднання в LifoQueue або закрити пошкоджене."""
+        with self._state_lock:
+            is_closed = self._closed
+        if is_closed or conn.closed or conn.broken:
+            with suppress(psycopg.Error):
+                conn.close()
+            return
+        try:
+            self._idle.put_nowait(conn)
+        except queue.Full:
+            with suppress(psycopg.Error):
+                conn.close()
+
+    @contextmanager
+    def connection(
+        self,
+        timeout: float | None = None,
+    ) -> Iterator[psycopg.Connection[Any]]:
+        """Видати з'єднання з пулу як контекстний менеджер із commit/rollback."""
+        # 1. Перевіряємо стан пулу й очікуємо вільний слот семафора
+        with self._state_lock:
+            if self._closed:
+                raise psycopg.OperationalError("Пул з'єднань crm_db закрито")
+
+        wait_seconds = self._timeout if timeout is None else max(0.1, float(timeout))
+        if not self._slots.acquire(timeout=wait_seconds):
+            raise psycopg.OperationalError("Таймаут очікування з'єднання з пулу crm_db")
+
+        # 2. Видаємо з'єднання та гарантуємо commit/rollback і повернення слота
+        conn: psycopg.Connection[Any] | None = None
+        try:
+            conn = self._checkout_connection()
+            try:
+                yield conn
+            except BaseException:
+                if not conn.closed and not conn.broken:
+                    try:
+                        conn.rollback()
+                    except psycopg.Error:
+                        conn.close()
+                raise
+            else:
+                if not conn.closed and not conn.broken:
+                    conn.commit()
+        finally:
+            if conn is not None:
+                self._checkin_connection(conn)
+            self._slots.release()
+
+    def close(self) -> None:
+        """Закрити пул і коректно звільнити всі вільні з'єднання PostgreSQL."""
+        with self._state_lock:
+            self._closed = True
+        while True:
+            try:
+                conn = self._idle.get_nowait()
+            except queue.Empty:
+                break
+            with suppress(psycopg.Error):
+                conn.close()
+
+
+def _build_connect_kwargs() -> dict[str, Any]:
+    """Сформувати параметри psycopg.connect із dict_row і жорсткими таймаутами."""
+    # 1. Завжди примусово задаємо lock_timeout=5s та statement_timeout=15s
+    kwargs: dict[str, Any] = {
+        "row_factory": dict_row,
+        "options": CRM_DB_OPTIONS,
+    }
+    # 2. За потреби додаємо безпечне SQL-трасування без PII-параметрів
+    if crm_settings.log_sql:
+        kwargs["cursor_factory"] = CrmTracingCursor
+    return kwargs
+
+
+def get_crm_pool() -> Any:
+    """Повернути singleton-пул з'єднань crm_db (psycopg_pool або LifoQueue fallback)."""
+    global _crm_pool
+    if _crm_pool is not None:
+        return _crm_pool
+
+    with _pool_lock:
+        if _crm_pool is not None:
+            return _crm_pool
+
+        # 1. Читаємо межі пулу з env та формуємо параметри підключення
+        min_size = max(1, int(os.getenv("CRM_DB_POOL_MIN", "2")))
+        max_size = max(min_size, int(os.getenv("CRM_DB_POOL_MAX", "10")))
+        timeout = max(1.0, float(os.getenv("CRM_DB_POOL_TIMEOUT", "10.0")))
+        connect_kwargs = _build_connect_kwargs()
+
+        # 2. Використовуємо psycopg_pool.ConnectionPool або резервний LifoQueue-пул
+        if _PsycopgConnectionPool is not None:
+            _crm_pool = _PsycopgConnectionPool(
+                conninfo=crm_settings.database_url,
+                min_size=min_size,
+                max_size=max_size,
+                timeout=timeout,
+                kwargs=connect_kwargs,
+                check=_PsycopgConnectionPool.check_connection,
+                open=True,
+            )
+        else:
+            _crm_pool = _FallbackConnectionPool(
+                crm_settings.database_url,
+                min_size=min_size,
+                max_size=max_size,
+                timeout=timeout,
+                kwargs=connect_kwargs,
+            )
+        return _crm_pool
+
+
+def close_crm_pool() -> None:
+    """Коректно закрити singleton-пул з'єднань crm_db при зупинці сервісу."""
+    global _crm_pool
+    with _pool_lock:
+        pool = _crm_pool
+        _crm_pool = None
+    if pool is not None:
+        pool.close()
+
+
+atexit.register(close_crm_pool)
+
+
+@contextmanager
+def get_crm_connection(
+    timeout: float | None = None,
+) -> Iterator[psycopg.Connection[Any]]:
+    """Видати з'єднання з пулу crm_db (dict_row, lock/statement timeout)."""
+    pool = get_crm_pool()
+    with pool.connection(timeout=timeout) as conn:
+        yield conn
 
 
 def check_crm_db_connection() -> bool:
     """Перевірити доступність PostgreSQL crm_db через SELECT 1."""
-    with get_crm_connection() as conn, conn.cursor() as cur:
+    with get_crm_connection(timeout=3.0) as conn, conn.cursor() as cur:
         cur.execute("SELECT 1 AS ok")
         row = cur.fetchone()
     return bool(row and row.get("ok") == 1)
@@ -256,6 +445,16 @@ def check_crm_db_connection() -> bool:
 def money_float(val: Decimal | int | float) -> float:
     """Округлити Decimal до 2 знаків (ROUND_HALF_UP) для JSON-відповіді."""
     return float(Decimal(str(val)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def require_row(
+    row: dict[str, Any] | None,
+    context: str = "crm_db",
+) -> dict[str, Any]:
+    """Гарантувати непорожній рядок SQL (RETURNING/COUNT) для типобезпеки mypy."""
+    if row is None:
+        raise RuntimeError(f"Очікувався рядок результату SQL ({context})")
+    return row
 
 
 def escape_ilike(term: str) -> str:
@@ -378,7 +577,7 @@ def init_crm_db() -> None:
     last_err: Exception | None = None
     for _ in range(12):
         try:
-            with get_crm_connection() as conn, conn.cursor() as cur:
+            with get_crm_connection(timeout=2.0) as conn, conn.cursor() as cur:
                 cur.execute("SELECT 1")
             last_err = None
             break

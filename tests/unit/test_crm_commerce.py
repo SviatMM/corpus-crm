@@ -223,8 +223,8 @@ def test_commerce_schemas_reject_inf_nan_overflow_and_normalize_naive_dates() ->
 
     # 2. Змішані naive та aware дати коректно нормалізуються в UTC без TypeError
     aware_due = datetime(2026, 12, 15, 14, 0, tzinfo=UTC)
-    naive_rem_ok = datetime(2026, 12, 15, 12, 0)
-    naive_rem_late = datetime(2026, 12, 15, 16, 0)
+    naive_rem_ok = datetime(2026, 12, 15, 12, 0, tzinfo=UTC).replace(tzinfo=None)
+    naive_rem_late = datetime(2026, 12, 15, 16, 0, tzinfo=UTC).replace(tzinfo=None)
 
     valid_task = TaskCreateRequest(
         title="Перевірити примірку",

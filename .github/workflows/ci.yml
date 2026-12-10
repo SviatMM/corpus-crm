@@ -1,0 +1,72 @@
+name: CORPUS CRM CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+concurrency:
+  group: corpus-crm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      crm-db:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_DB: crm_db
+          POSTGRES_USER: crm_admin
+          POSTGRES_PASSWORD: ci_crm_test_password
+        ports:
+          - 5435:5432
+        options: >-
+          --health-cmd="pg_isready -U crm_admin -d crm_db"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      APP_ENV: testing
+      CRM_DATABASE_URL: postgresql://crm_admin:ci_crm_test_password@127.0.0.1:5435/crm_db
+      LOG_SQL: "0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Set up Node.js for frontend syntax check
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Lint with ruff
+        run: uv run ruff check .
+
+      - name: Format check with ruff
+        run: uv run ruff format --check .
+
+      - name: Typecheck with mypy
+        run: uv run mypy src
+
+      - name: Check storefront CRM JS syntax
+        run: node --check src/static/js/*.js src/static/js/views/*.js
+
+      - name: Apply non-destructive schema and seed catalogs
+        run: |
+          PYTHONPATH=src uv run python -c "from db import close_crm_pool, init_crm_db; init_crm_db(); close_crm_pool()"
+
+      - name: Run pytest with coverage
+        run: PYTHONPATH=src uv run pytest --cov=src --cov-report=term-missing -q

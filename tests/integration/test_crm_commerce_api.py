@@ -1,91 +1,15 @@
 """Інтеграційні ASGI-тести CORPUS CRM v0.3.0 на живій БД crm_db (:5435)."""
 
-import asyncio
-import json
 import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from conftest import asgi_request as _asgi_request
+from conftest import crm_db_ready as _crm_db_ready
 
 from config import crm_settings
-from crm_api import app
 from crypto import hash_password, hash_session_token
-from db import check_crm_db_connection, get_crm_connection
-
-
-def _asgi_request(
-    method: str,
-    path: str,
-    *,
-    headers: dict[str, str] | None = None,
-    payload: dict | None = None,
-) -> tuple[int, dict]:
-    """Виконати реальний HTTP-запит через FastAPI ASGI без мережевого сокета."""
-    body = (
-        json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        if payload is not None
-        else b""
-    )
-    raw_headers = [
-        (k.lower().encode("latin-1"), v.encode("latin-1"))
-        for k, v in (headers or {}).items()
-    ]
-    if body and not any(k == b"content-type" for k, _ in raw_headers):
-        raw_headers.append((b"content-type", b"application/json"))
-
-    query_string = b""
-    route_path = path
-    if "?" in path:
-        route_path, qs = path.split("?", 1)
-        query_string = qs.encode("latin-1")
-
-    scope = {
-        "type": "http",
-        "asgi": {"version": "3.0"},
-        "http_version": "1.1",
-        "method": method.upper(),
-        "scheme": "http",
-        "path": route_path,
-        "raw_path": route_path.encode("latin-1"),
-        "query_string": query_string,
-        "headers": raw_headers,
-        "client": ("127.0.0.1", 51000),
-        "server": ("127.0.0.1", 8102),
-    }
-
-    sent = False
-    status_code = 500
-    chunks: list[bytes] = []
-
-    async def receive() -> dict:
-        nonlocal sent
-        if not sent:
-            sent = True
-            return {"type": "http.request", "body": body, "more_body": False}
-        return {"type": "http.disconnect"}
-
-    async def send(message: dict) -> None:
-        nonlocal status_code
-        if message["type"] == "http.response.start":
-            status_code = message["status"]
-        elif message["type"] == "http.response.body":
-            chunks.append(message.get("body", b""))
-
-    asyncio.run(app(scope, receive, send))
-    raw_resp = b"".join(chunks).decode("utf-8", errors="replace")
-    try:
-        parsed = json.loads(raw_resp) if raw_resp else {}
-    except json.JSONDecodeError:
-        parsed = {"raw": raw_resp}
-    return status_code, parsed
-
-
-def _crm_db_ready() -> bool:
-    """Перевірити, чи доступна локальна/Docker база crm_db (:5435)."""
-    try:
-        return check_crm_db_connection()
-    except Exception:  # noqa: BLE001
-        return False
+from db import get_crm_connection
 
 
 def _login(email: str, password: str) -> dict:

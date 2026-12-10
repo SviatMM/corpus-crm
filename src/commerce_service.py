@@ -25,7 +25,7 @@ from commerce_schemas import (
     TemplateCreateRequest,
     TemplateUpdateRequest,
 )
-from db import escape_ilike, get_crm_connection, money_float
+from db import escape_ilike, get_crm_connection, money_float, require_row
 from service import CrmError
 
 logger = logging.getLogger("corpus_crm.commerce")
@@ -357,7 +357,7 @@ def create_pipeline(operator: dict, req: PipelineCreateRequest) -> dict:
                     operator["id"],
                 ),
             )
-            pipe = cur.fetchone()
+            pipe = require_row(cur.fetchone(), "create_pipeline")
 
             # 2. Створюємо всі етапи воронки в одній транзакції
             stages: list[dict] = []
@@ -387,7 +387,7 @@ def create_pipeline(operator: dict, req: PipelineCreateRequest) -> dict:
                         json.dumps(st.auto_actions, ensure_ascii=False),
                     ),
                 )
-                row = cur.fetchone()
+                row = require_row(cur.fetchone(), "create_pipeline_stage")
                 stages.append(
                     {
                         "id": row["id"],
@@ -902,7 +902,7 @@ def create_deal(operator: dict, req: DealCreateRequest) -> dict:
                 lost_at,
             ),
         )
-        deal = cur.fetchone()
+        deal = require_row(cur.fetchone(), "create_deal")
 
         cur.execute(
             """
@@ -1144,7 +1144,7 @@ def move_deal_stage(
             "SELECT id, full_name, email FROM crm_customers WHERE id = %s",
             (deal["customer_id"],),
         )
-        customer = cur.fetchone()
+        customer = require_row(cur.fetchone(), "move_deal_stage.customer")
         cur.execute(
             """
             INSERT INTO crm_activities (
@@ -1273,7 +1273,7 @@ def add_deal_item(
                 line_total,
             ),
         )
-        item_id = int(cur.fetchone()["id"])
+        item_id = int(require_row(cur.fetchone(), "add_deal_item")["id"])
         _recalc_deal_amount_in_tx(cur, deal_id)
         if deal["status"] == "won" and deal["company_id"] is not None:
             _recalculate_company_ltv(cur, int(deal["company_id"]), activate_if_won=True)
@@ -1421,7 +1421,7 @@ def create_company(operator: dict, req: CompanyCreateRequest) -> dict:
                     req.status,
                 ),
             )
-            r = cur.fetchone()
+            r = require_row(cur.fetchone(), "create_company")
     except psycopg.errors.UniqueViolation as exc:
         raise CrmError(
             "Компанія з таким податковим номером (tax_id) уже існує", 409
@@ -1511,7 +1511,7 @@ def update_company(
                     company_id,
                 ),
             )
-            r = cur.fetchone()
+            r = require_row(cur.fetchone(), "update_company")
     except psycopg.errors.UniqueViolation as exc:
         raise CrmError(
             "Компанія з таким податковим номером (tax_id) уже існує", 409
@@ -1581,7 +1581,7 @@ def create_cold_customer(operator: dict, req: CustomerCreateRequest) -> dict:
                     req.tier,
                 ),
             )
-            r = cur.fetchone()
+            r = require_row(cur.fetchone(), "create_cold_customer")
     except psycopg.errors.UniqueViolation as exc:
         raise CrmError(
             f"Клієнт із email «{req.email}» уже існує в CORPUS CRM", 409
@@ -1798,7 +1798,7 @@ def create_task(operator: dict, req: TaskCreateRequest) -> dict:
                 reminder_at,
             ),
         )
-        task_id = int(cur.fetchone()["id"])
+        task_id = int(require_row(cur.fetchone(), "create_task")["id"])
         task = _fetch_task_by_id(cur, task_id)
 
     return {"task": task}
@@ -2074,7 +2074,7 @@ def create_customer_activity(
                 req.occurred_at,
             ),
         )
-        r = cur.fetchone()
+        r = require_row(cur.fetchone(), "create_activity")
     return {
         "activity": {
             "id": r["id"],
@@ -2130,7 +2130,7 @@ def sync_catalog_snapshot(req: CatalogSyncRequest) -> dict:
                     prod.image_url,
                 ),
             )
-            crm_prod_id = int(cur.fetchone()["id"])
+            crm_prod_id = int(require_row(cur.fetchone(), "sync_catalog_product")["id"])
             products_synced += 1
 
             # 2. Upsert усіх SKU-варіантів у crm_catalog_variants
@@ -2420,7 +2420,7 @@ def create_tag(operator: dict, req: TagCreateRequest) -> dict:
                 """,
                 (req.slug, req.name, req.category, req.color_hex),
             )
-            r = cur.fetchone()
+            r = require_row(cur.fetchone(), "create_tag")
     except psycopg.errors.UniqueViolation as exc:
         raise CrmError(f"Тег із slug «{req.slug}» уже існує", 409) from exc
 
@@ -2492,7 +2492,7 @@ def create_template(operator: dict, req: TemplateCreateRequest) -> dict:
                     req.body_template,
                 ),
             )
-            r = cur.fetchone()
+            r = require_row(cur.fetchone(), "create_template")
     except psycopg.errors.UniqueViolation as exc:
         raise CrmError(f"Шаблон із ключем «{req.template_key}» уже існує", 409) from exc
 
@@ -2561,7 +2561,7 @@ def update_template(
                 template_id,
             ),
         )
-        r = cur.fetchone()
+        r = require_row(cur.fetchone(), "update_template")
 
     return {
         "template": {

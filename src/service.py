@@ -17,8 +17,9 @@ from crypto import (
     hash_session_token,
     sign_timestamped_payload,
     verify_password,
+    verify_password_dummy,
 )
-from db import escape_ilike, get_crm_connection, money_float
+from db import escape_ilike, get_crm_connection, money_float, require_row
 from schemas import (
     BackfillSyncRequest,
     CustomerNoteCreateRequest,
@@ -34,6 +35,8 @@ _TWO_DP = Decimal("0.01")
 _WRITE_ROLES = frozenset({"admin", "sales_lead", "manager", "support"})
 _ORDER_STATE_NAMESPACE = uuid.UUID("7c8b2e5a-4f10-4b88-9b71-2a3d4e5f6a7b")
 _ORDER_STATE_SOURCE = "corpus_crm_order_state"
+_MAX_FAILED_LOGIN_ATTEMPTS = 5
+_FAST_WEBHOOK_TIMEOUT_SECONDS = 3.0
 
 
 class CrmError(Exception):
@@ -154,34 +157,27 @@ def compute_customer_metrics(
     return aov, new_tier, segment, just_promoted
 
 
-def _dispatch_vip_upgrade_webhook(
+def deliver_outbox_webhook(
+    target_url: str,
+    payload: dict,
     *,
-    external_user_id: int,
-    email: str,
-    lifetime_value: Decimal,
-    paid_orders_count: int,
-) -> bool:
-    """Надіслати підписаний Timestamp-HMAC вебхук авто-VIP назад у CORPUS TERRAE."""
-    # 1. Формуємо тіло вебхуку й Timestamp-bound HMAC-SHA256 підпис
-    payload = {
-        "event_id": str(uuid.uuid4()),
-        "event_type": "customer.vip_upgraded",
-        "external_user_id": external_user_id,
-        "email": email,
-        "tier": "vip",
-        "lifetime_value": str(lifetime_value.quantize(_TWO_DP, rounding=ROUND_HALF_UP)),
-        "paid_orders_count": paid_orders_count,
-    }
+    timeout: float = _FAST_WEBHOOK_TIMEOUT_SECONDS,
+) -> tuple[bool, str | None]:
+    """Надіслати підписаний Timestamp-HMAC вебхук із crm_outbox_events без проксі."""
+    # 1. Валідуємо схему URL (дозволяємо лише http/https) та підписуємо тіло HMAC
+    if not target_url.startswith(("http://", "https://")):
+        return False, "Недопустима схема URL вебхуку (дозволено лише http/https)"
+
     raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     timestamp = str(int(time.time()))
     signature = sign_timestamped_payload(
         raw_body, timestamp, crm_settings.webhook_secret
     )
 
-    # 2. Надсилаємо HTTP POST без системного проксі з таймаутом 5 с
+    # 2. Виконуємо HTTP POST без системного проксі з явним таймаутом
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     req = urllib.request.Request(
-        crm_settings.store_webhook_url,
+        target_url,
         data=raw_body,
         method="POST",
         headers={
@@ -191,15 +187,119 @@ def _dispatch_vip_upgrade_webhook(
         },
     )
     try:
-        with opener.open(req, timeout=5) as resp:
-            return 200 <= resp.status < 300
+        with opener.open(req, timeout=timeout) as resp:
+            if 200 <= resp.status < 300:
+                return True, None
+            return False, f"HTTP {resp.status}"
+    except urllib.error.HTTPError as exc:
+        return False, f"HTTP {exc.code}: {exc.reason}"[:900]
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        logger.warning(
-            "Не вдалося доставити VIP-вебхук у CORPUS TERRAE для user_id=%s: %s",
-            external_user_id,
-            exc,
+        err_text = (str(exc).strip() or type(exc).__name__)[:900]
+        return False, err_text
+
+
+def _enqueue_vip_outbox_in_tx(
+    cur,
+    *,
+    customer_id: int,
+    external_user_id: int,
+    email: str,
+    lifetime_value: Decimal,
+    paid_orders_count: int,
+) -> dict:
+    """Зберегти подію customer.vip_upgraded у crm_outbox_events в тій самій TX."""
+    # 1. Генеруємо стабільний UUID події та формуємо підписаний конверт для Store
+    event_id = str(uuid.uuid4())
+    target_url = crm_settings.store_webhook_url
+    payload = {
+        "event_id": event_id,
+        "event_type": "customer.vip_upgraded",
+        "external_user_id": external_user_id,
+        "email": email,
+        "tier": "vip",
+        "lifetime_value": str(lifetime_value.quantize(_TWO_DP, rounding=ROUND_HALF_UP)),
+        "paid_orders_count": paid_orders_count,
+    }
+
+    # 2. Атомарно записуємо pending-подію у crm_outbox_events перед COMMIT
+    cur.execute(
+        """
+        INSERT INTO crm_outbox_events (
+            id, aggregate_type, aggregate_id, event_type,
+            target_url, payload_json, status, attempts
         )
-        return False
+        VALUES (
+            %s::uuid, 'customer', %s, 'customer.vip_upgraded',
+            %s, %s::jsonb, 'pending', 0
+        )
+        """,
+        (
+            event_id,
+            customer_id,
+            target_url,
+            json.dumps(payload, ensure_ascii=False),
+        ),
+    )
+    return {
+        "outbox_id": event_id,
+        "target_url": target_url,
+        "payload": payload,
+    }
+
+
+def _attempt_fast_outbox_dispatch(
+    outbox_item: dict,
+    *,
+    timeout: float = _FAST_WEBHOOK_TIMEOUT_SECONDS,
+) -> bool:
+    """Спробувати доставити outbox-вебхук одразу після COMMIT і оновити його статус."""
+    # 1. Надсилаємо HTTP POST поза будь-якою БД-транзакцією
+    ok, err_msg = deliver_outbox_webhook(
+        outbox_item["target_url"],
+        outbox_item["payload"],
+        timeout=timeout,
+    )
+    outbox_id = outbox_item["outbox_id"]
+
+    # 2. Короткою TX фіксуємо published або плануємо ретрай для outbox_worker
+    with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
+        if ok:
+            cur.execute(
+                """
+                UPDATE crm_outbox_events
+                SET status = 'published',
+                    published_at = NOW(),
+                    last_error = NULL,
+                    next_retry_at = NULL
+                WHERE id = %s::uuid
+                  AND status = 'pending'
+                """,
+                (outbox_id,),
+            )
+        else:
+            safe_err = (err_msg or "Помилка доставки вебхуку")[:900]
+            cur.execute(
+                """
+                UPDATE crm_outbox_events
+                SET attempts = LEAST(20, attempts + 1),
+                    last_error = %s,
+                    next_retry_at = NOW() + make_interval(
+                        secs => LEAST(300, 5 * POWER(2, LEAST(attempts, 6))::int)
+                    )
+                WHERE id = %s::uuid
+                  AND status = 'pending'
+                """,
+                (safe_err, outbox_id),
+            )
+
+    if not ok:
+        logger.warning(
+            "Швидка доставка VIP-вебхуку %s не вдалася "
+            "(залишено в crm_outbox_events для ретраю): %s",
+            outbox_id,
+            err_msg,
+        )
+    return ok
 
 
 def _format_customer_row(
@@ -444,44 +544,117 @@ def _log_communication_in_tx(
     }
 
 
-def login_operator(email: str, password: str) -> dict:
-    """Автентифікувати CRM-оператора та створити відкличну сесію в crm_sessions."""
-    with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
-        # 1. Шукаємо активного оператора за email разом із 3NF правами crm_roles
+def login_operator(
+    email: str,
+    password: str,
+    ip_address: str | None = None,
+    user_agent: str | None = None,
+) -> dict:
+    """Автентифікувати CRM-оператора з lockout, dummy PBKDF2 та аудитом сесії."""
+    # 1. Шукаємо оператора без тривалого локу БД (щоб PBKDF2 не тримав транзакцію)
+    normalized_email = email.strip().lower()
+    with get_crm_connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
             SELECT o.id, o.email, o.password_hash, o.full_name, o.role,
                    o.team_id, o.manager_operator_id, o.is_active,
+                   o.failed_login_attempts, o.locked_until,
+                   (o.locked_until IS NOT NULL AND o.locked_until > NOW()) AS is_locked,
                    r.can_manage_pipelines, r.can_manage_deals,
                    r.can_escalate_tasks, r.can_export_pii, r.is_admin
             FROM crm_operators o
             JOIN crm_roles r ON r.code = o.role
             WHERE LOWER(o.email) = LOWER(%s)
             """,
-            (email.strip().lower(),),
+            (normalized_email,),
         )
         op = cur.fetchone()
-        if op is None or not op["is_active"]:
-            raise CrmError("Невірний email або пароль оператора CRM", 401)
 
-        # 2. Перевіряємо PBKDF2-хеш пароля в constant-time
-        if not verify_password(password, op["password_hash"]):
-            raise CrmError("Невірний email або пароль оператора CRM", 401)
+    # 2. Для невідомого/неактивного email виконуємо повний dummy PBKDF2 (anti-oracle)
+    if op is None or not op["is_active"]:
+        verify_password_dummy(password)
+        raise CrmError("Невірний email або пароль оператора CRM", 401)
 
-        # 3. Створюємо токен сесії й зберігаємо лише його SHA-256 хеш
-        raw_token, token_hash = generate_session_token()
-        expires_at = datetime.now(UTC) + timedelta(
-            seconds=crm_settings.operator_session_ttl_seconds
+    # 3. Блокуємо вхід із 429, якщо акаунт перебуває під активним lockout
+    if bool(op["is_locked"]):
+        raise CrmError(
+            "Акаунт оператора тимчасово заблоковано через перевищення "
+            "спроб входу. Спробуйте через 15 хвилин.",
+            429,
+        )
+
+    # 4. Перевіряємо PBKDF2-хеш пароля у constant-time поза межами транзакції БД
+    if not verify_password(password, op["password_hash"]):
+        with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE crm_operators
+                SET failed_login_attempts = CASE
+                        WHEN locked_until IS NOT NULL AND locked_until <= NOW() THEN 1
+                        ELSE failed_login_attempts + 1
+                    END,
+                    locked_until = CASE
+                        WHEN (
+                            CASE
+                                WHEN locked_until IS NOT NULL AND locked_until <= NOW()
+                                    THEN 1
+                                ELSE failed_login_attempts + 1
+                            END
+                        ) >= %s THEN NOW() + INTERVAL '15 minutes'
+                        ELSE NULL
+                    END
+                WHERE id = %s
+                """,
+                (_MAX_FAILED_LOGIN_ATTEMPTS, op["id"]),
+            )
+        raise CrmError("Невірний email або пароль оператора CRM", 401)
+
+    # 5. Короткою TX перевіряємо lockout-гонку, скидаємо лічильник і пишемо сесію
+    clean_ip = (ip_address.strip()[:64] or None) if ip_address else None
+    clean_ua = (user_agent.strip()[:300] or None) if user_agent else None
+    raw_token, token_hash = generate_session_token()
+    expires_at = datetime.now(UTC) + timedelta(
+        seconds=crm_settings.operator_session_ttl_seconds
+    )
+
+    with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT is_active,
+                   (locked_until IS NOT NULL AND locked_until > NOW()) AS is_locked
+            FROM crm_operators
+            WHERE id = %s
+            FOR UPDATE
+            """,
+            (op["id"],),
+        )
+        fresh_state = cur.fetchone()
+        if fresh_state is None or not fresh_state["is_active"]:
+            raise CrmError("Невірний email або пароль оператора CRM", 401)
+        if bool(fresh_state["is_locked"]):
+            raise CrmError(
+                "Акаунт оператора тимчасово заблоковано через перевищення "
+                "спроб входу. Спробуйте через 15 хвилин.",
+                429,
+            )
+
+        cur.execute(
+            """
+            INSERT INTO crm_sessions (
+                operator_id, token_hash, ip_address, user_agent, expires_at
+            )
+            VALUES (%s, %s, %s, %s, %s)
+            """,
+            (op["id"], token_hash, clean_ip, clean_ua, expires_at),
         )
         cur.execute(
             """
-            INSERT INTO crm_sessions (operator_id, token_hash, expires_at)
-            VALUES (%s, %s, %s)
+            UPDATE crm_operators
+            SET last_login_at = now(),
+                failed_login_attempts = 0,
+                locked_until = NULL
+            WHERE id = %s
             """,
-            (op["id"], token_hash, expires_at),
-        )
-        cur.execute(
-            "UPDATE crm_operators SET last_login_at = now() WHERE id = %s",
             (op["id"],),
         )
 
@@ -837,17 +1010,19 @@ def ingest_outbox_event(event: dict) -> dict:
                     source_event_id=parsed_event_id,
                 )
                 communications_created += 1
-                vip_webhook_target = {
-                    "external_user_id": cust["external_user_id"],
-                    "email": cust["email"],
-                    "lifetime_value": ltv,
-                    "paid_orders_count": paid_orders_count,
-                }
+                vip_webhook_target = _enqueue_vip_outbox_in_tx(
+                    cur,
+                    customer_id=int(cust["id"]),
+                    external_user_id=int(cust["external_user_id"]),
+                    email=cust["email"],
+                    lifetime_value=ltv,
+                    paid_orders_count=paid_orders_count,
+                )
 
-    # 6. Поза межами БД-транзакції відправляємо підписаний VIP-вебхук у магазин
+    # 6. Поза межами БД-транзакції робимо швидку спробу доставки VIP-вебхуку
     vip_webhook_delivered = False
     if vip_webhook_target is not None:
-        vip_webhook_delivered = _dispatch_vip_upgrade_webhook(**vip_webhook_target)
+        vip_webhook_delivered = _attempt_fast_outbox_dispatch(vip_webhook_target)
 
     return {
         "ok": True,
@@ -899,6 +1074,7 @@ def sync_backfill_customers(req: BackfillSyncRequest) -> dict:
             )
             existing_last = _ensure_utc(cust["last_order_at"])
             incoming_last = _ensure_utc(item.last_order_at)
+            kept_last_order: datetime | None
             if existing_last is not None and incoming_last is not None:
                 kept_last_order = max(existing_last, incoming_last)
             else:
@@ -932,18 +1108,20 @@ def sync_backfill_customers(req: BackfillSyncRequest) -> dict:
             synced += 1
             if just_promoted:
                 promoted_targets.append(
-                    {
-                        "external_user_id": item.external_user_id,
-                        "email": item.email,
-                        "lifetime_value": kept_ltv,
-                        "paid_orders_count": kept_paid,
-                    }
+                    _enqueue_vip_outbox_in_tx(
+                        cur,
+                        customer_id=int(cust["id"]),
+                        external_user_id=item.external_user_id,
+                        email=cust["email"],
+                        lifetime_value=kept_ltv,
+                        paid_orders_count=kept_paid,
+                    )
                 )
 
-    # 2. Доставляємо VIP-вебхуки для клієнтів, які пройшли поріг під час backfill
+    # 2. Швидко доставляємо VIP-вебхуки після COMMIT (невдалі залишаться в outbox)
     delivered = 0
     for target in promoted_targets:
-        if _dispatch_vip_upgrade_webhook(**target):
+        if _attempt_fast_outbox_dispatch(target):
             delivered += 1
 
     return {
@@ -966,7 +1144,7 @@ def get_crm_overview() -> dict:
             FROM crm_customers
             """
         )
-        cust_kpi = cur.fetchone()
+        cust_kpi = require_row(cur.fetchone(), "overview.customers")
 
         # 2. Агрегуємо відкриті тікети, активні Back-in-Stock та комунікації
         cur.execute(
@@ -978,7 +1156,7 @@ def get_crm_overview() -> dict:
             FROM crm_tickets
             """
         )
-        ticket_kpi = cur.fetchone()
+        ticket_kpi = require_row(cur.fetchone(), "overview.tickets")
 
         cur.execute(
             """
@@ -987,7 +1165,7 @@ def get_crm_overview() -> dict:
             FROM back_in_stock_subscriptions
             """
         )
-        bis_kpi = cur.fetchone()
+        bis_kpi = require_row(cur.fetchone(), "overview.back_in_stock")
 
         cur.execute(
             """
@@ -1020,7 +1198,7 @@ def get_crm_overview() -> dict:
             """,
             (_ORDER_STATE_SOURCE,),
         )
-        comm_kpi = cur.fetchone()
+        comm_kpi = require_row(cur.fetchone(), "overview.communications")
 
     return {
         "total_customers": int(cust_kpi["total_customers"]),
@@ -1419,19 +1597,21 @@ def update_customer(
                 customer_id,
             ),
         )
-        updated = cur.fetchone()
+        updated = require_row(cur.fetchone(), "update_customer")
         tag_details = fetch_customer_tags_map(cur, [customer_id]).get(customer_id, [])
 
         if just_promoted and updated["external_user_id"] is not None:
-            vip_target = {
-                "external_user_id": updated["external_user_id"],
-                "email": updated["email"],
-                "lifetime_value": Decimal(str(updated["lifetime_value"])),
-                "paid_orders_count": int(updated["paid_orders_count"]),
-            }
+            vip_target = _enqueue_vip_outbox_in_tx(
+                cur,
+                customer_id=int(updated["id"]),
+                external_user_id=int(updated["external_user_id"]),
+                email=updated["email"],
+                lifetime_value=Decimal(str(updated["lifetime_value"])),
+                paid_orders_count=int(updated["paid_orders_count"]),
+            )
 
     vip_webhook_delivered = (
-        _dispatch_vip_upgrade_webhook(**vip_target) if vip_target else False
+        _attempt_fast_outbox_dispatch(vip_target) if vip_target else False
     )
     return {
         "customer": _format_customer_row(updated, tag_details=tag_details),
@@ -1459,7 +1639,7 @@ def add_customer_note(
             """,
             (customer_id, operator["id"], req.body, req.is_pinned),
         )
-        row = cur.fetchone()
+        row = require_row(cur.fetchone(), "add_customer_note")
     return {
         "note": {
             "id": row["id"],
@@ -1517,7 +1697,7 @@ def subscribe_back_in_stock_internal(req: InternalBackInStockRequest) -> dict:
                 """,
                 (req.external_user_id, req.variant_id),
             )
-            sub = cur.fetchone()
+            sub = require_row(cur.fetchone(), "subscribe_back_in_stock")
 
         cur.execute(
             """
@@ -1667,7 +1847,7 @@ def create_ticket_internal(req: InternalTicketCreateRequest) -> dict:
                 priority,
             ),
         )
-        row = cur.fetchone()
+        row = require_row(cur.fetchone(), "create_ticket_internal")
         cur.execute(
             """
             INSERT INTO crm_ticket_messages (
@@ -1771,7 +1951,7 @@ def add_customer_ticket_message_internal(
             """,
             (ticket_id, req.sender_name, req.body),
         )
-        msg = cur.fetchone()
+        msg = require_row(cur.fetchone(), "add_customer_ticket_message")
         new_status = (
             "open" if ticket["status"] == "waiting_customer" else ticket["status"]
         )
@@ -1904,7 +2084,7 @@ def update_ticket_operator(
             """,
             (new_status, new_priority, new_assigned, resolved_at, ticket_id),
         )
-        row = cur.fetchone()
+        row = require_row(cur.fetchone(), "update_ticket_operator")
     return {
         "ticket": {
             "id": row["id"],
@@ -1949,7 +2129,7 @@ def add_operator_ticket_message(
             """,
             (ticket_id, operator["full_name"], body),
         )
-        msg = cur.fetchone()
+        msg = require_row(cur.fetchone(), "add_operator_ticket_message")
         next_status = (
             "waiting_customer"
             if ticket["status"] in ("open", "in_progress")

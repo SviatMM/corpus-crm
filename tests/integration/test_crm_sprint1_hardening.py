@@ -1,6 +1,5 @@
 """Інтеграційні регресійні тести Sprint 1 (C-03, H-01, H-04, M-04, M-05, L-03)."""
 
-import asyncio
 import json
 import time
 import uuid
@@ -9,97 +8,20 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
+from conftest import asgi_request as _asgi_request
+from conftest import crm_db_ready as _crm_db_ready
 
 import commerce_service
 import service
 from commerce_schemas import PipelineCreateRequest, PipelineStageCreateRequest
 from config import crm_settings
-from crm_api import app
 from crypto import hash_password, hash_session_token, sign_timestamped_payload
-from db import check_crm_db_connection, get_crm_connection
+from db import get_crm_connection
 from schemas import (
     BackfillCustomerItem,
     BackfillSyncRequest,
     InternalBackInStockRequest,
 )
-
-
-def _asgi_request(
-    method: str,
-    path: str,
-    *,
-    headers: dict[str, str] | None = None,
-    payload: dict | None = None,
-    raw_body: bytes | None = None,
-) -> tuple[int, dict]:
-    """Виконати реальний HTTP-запит через FastAPI ASGI без мережевого сокета."""
-    if raw_body is not None:
-        body = raw_body
-    elif payload is not None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    else:
-        body = b""
-
-    raw_headers = [
-        (k.lower().encode("latin-1"), v.encode("latin-1"))
-        for k, v in (headers or {}).items()
-    ]
-    if body and not any(k == b"content-type" for k, _ in raw_headers):
-        raw_headers.append((b"content-type", b"application/json"))
-
-    query_string = b""
-    route_path = path
-    if "?" in path:
-        route_path, qs = path.split("?", 1)
-        query_string = qs.encode("latin-1")
-
-    scope = {
-        "type": "http",
-        "asgi": {"version": "3.0"},
-        "http_version": "1.1",
-        "method": method.upper(),
-        "scheme": "http",
-        "path": route_path,
-        "raw_path": route_path.encode("latin-1"),
-        "query_string": query_string,
-        "headers": raw_headers,
-        "client": ("127.0.0.1", 51000),
-        "server": ("127.0.0.1", 8102),
-    }
-
-    sent = False
-    status_code = 500
-    chunks: list[bytes] = []
-
-    async def receive() -> dict:
-        nonlocal sent
-        if not sent:
-            sent = True
-            return {"type": "http.request", "body": body, "more_body": False}
-        return {"type": "http.disconnect"}
-
-    async def send(message: dict) -> None:
-        nonlocal status_code
-        if message["type"] == "http.response.start":
-            status_code = message["status"]
-        elif message["type"] == "http.response.body":
-            chunks.append(message.get("body", b""))
-
-    asyncio.run(app(scope, receive, send))
-    raw_resp = b"".join(chunks).decode("utf-8", errors="replace")
-    try:
-        parsed = json.loads(raw_resp) if raw_resp else {}
-    except json.JSONDecodeError:
-        parsed = {"raw": raw_resp}
-    return status_code, parsed
-
-
-def _crm_db_ready() -> bool:
-    """Перевірити доступність бази crm_db (:5435) для інтеграційних тестів."""
-    try:
-        return check_crm_db_connection()
-    except Exception:  # noqa: BLE001
-        return False
 
 
 def _login(email: str, password: str) -> dict:
@@ -1254,6 +1176,13 @@ def test_m05_l03_stability_fk_400_infinity_422_tasks_200plus_bis_and_backfill() 
                 )
             for cid in (customer_id, backfill_cust_id, bis_cust_id):
                 if cid is not None:
+                    cur.execute(
+                        """
+                        DELETE FROM crm_outbox_events
+                        WHERE aggregate_type = 'customer' AND aggregate_id = %s
+                        """,
+                        (cid,),
+                    )
                     cur.execute("DELETE FROM crm_customers WHERE id = %s", (cid,))
             cur.execute(
                 "DELETE FROM crm_sessions WHERE token_hash = %s",

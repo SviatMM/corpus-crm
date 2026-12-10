@@ -84,6 +84,9 @@ CREATE TABLE IF NOT EXISTS crm_operators (
     max_active_deals INTEGER NOT NULL DEFAULT 50
         CONSTRAINT chk_crm_operators_max_deals CHECK (max_active_deals BETWEEN 1 AND 500),
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    failed_login_attempts INTEGER NOT NULL DEFAULT 0
+        CONSTRAINT chk_crm_operators_failed_logins CHECK (failed_login_attempts >= 0),
+    locked_until TIMESTAMPTZ,
     last_login_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT chk_crm_operators_not_self CHECK (
@@ -732,6 +735,8 @@ ALTER TABLE crm_operators
     ADD COLUMN IF NOT EXISTS manager_operator_id BIGINT REFERENCES crm_operators(id) ON DELETE SET NULL,
     ADD COLUMN IF NOT EXISTS external_store_user_id BIGINT,
     ADD COLUMN IF NOT EXISTS max_active_deals INTEGER NOT NULL DEFAULT 50,
+    ADD COLUMN IF NOT EXISTS failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS locked_until TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ;
 
 ALTER TABLE crm_sessions
@@ -864,6 +869,16 @@ BEGIN
         ALTER TABLE crm_operators
             ADD CONSTRAINT chk_crm_operators_not_self
             CHECK (manager_operator_id IS NULL OR manager_operator_id <> id);
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'chk_crm_operators_failed_logins'
+          AND conrelid = 'public.crm_operators'::regclass
+    ) THEN
+        ALTER TABLE crm_operators
+            ADD CONSTRAINT chk_crm_operators_failed_logins
+            CHECK (failed_login_attempts >= 0);
     END IF;
 
     IF NOT EXISTS (

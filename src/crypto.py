@@ -7,6 +7,10 @@ import time
 
 _PBKDF2_ITERATIONS = 600_000
 _HMAC_MAX_SKEW_SECONDS = 300
+_DUMMY_PBKDF2_SALT = "corpus_crm_dummy_timing_salt_2026"
+_DUMMY_PASSWORD_HASH = (
+    f"pbkdf2_sha256${_PBKDF2_ITERATIONS}${_DUMMY_PBKDF2_SALT}${'0' * 64}"
+)
 
 
 def hash_password(plain_password: str) -> str:
@@ -44,6 +48,14 @@ def verify_password(plain_password: str, stored_hash: str) -> bool:
         iterations,
     ).hex()
     return hmac.compare_digest(candidate, expected)
+
+
+def verify_password_dummy(password: str) -> bool:
+    """Виконати повний раунд PBKDF2 (600k) для усунення timing-оракула email."""
+    # 1. Запускаємо повний обсяг PBKDF2-HMAC-SHA256 на фіктивній солі
+    verify_password(password, _DUMMY_PASSWORD_HASH)
+    # 2. Завжди повертаємо False незалежно від переданого пароля
+    return False
 
 
 def generate_session_token() -> tuple[str, str]:
