@@ -1,9 +1,15 @@
 <!doctype html>
-<html lang="uk" data-theme="light">
+<html lang="uk" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>CORPUS CRM · Customer 360, Support &amp; Pipelines</title>
+    <title>CORPUS CRM · Customer 360, Orders &amp; Pipelines</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@400;500;600&family=Inter:wght@400;500;600&display=swap"
+    />
     <link rel="stylesheet" href="/static/css/tokens.css" />
     <link rel="stylesheet" href="/static/css/layout.css" />
     <link rel="stylesheet" href="/static/css/components.css" />
@@ -14,17 +20,17 @@
         <div class="auth-card__brand">
           <div class="brand-mark">
             <span class="brand-mark__title">CORPUS CRM</span>
-            <span class="brand-mark__sub">v0.3.0 · :8102 · crm_db (25)</span>
+            <span class="brand-mark__sub">v0.3.0 · :8102 · crm_db</span>
           </div>
           <button id="login-theme-toggle" class="btn btn--ghost btn--sm" type="button">
-            Тема
+            Світла
           </button>
         </div>
 
         <p class="eyebrow">AUTONOMOUS OPERATOR AUTH · ZERO SHARED JWT</p>
         <h1>Вхід до CORPUS CRM</h1>
         <p class="muted">
-          Операційна панель клієнтів 360°, VIP-лояльності, тікетів підтримки, Back-in-Stock та воронок продажів.
+          Операційна панель клієнтів 360°, замовлень, VIP-лояльності, тікетів підтримки, Back-in-Stock та воронок продажів.
         </p>
 
         <form id="login-form" class="form-stack">
@@ -56,7 +62,10 @@
 
         <div class="auth-card__footer">
           <span>Dev: <code class="mono">crm.lead@corpusterrae.ua</code> / <code class="mono">crm2026</code></span>
-          <a id="login-store-link" class="muted" href="/" target="_blank" rel="noopener noreferrer">Вітрина ↗</a>
+          <a id="login-store-link" class="ext-inline-link muted" href="/" target="_blank" rel="noopener noreferrer">
+            <span>Вітрина</span>
+            <span class="icon-slot" data-icon="arrow-up-right" data-size="13"></span>
+          </a>
         </div>
       </div>
     </section>
@@ -71,7 +80,7 @@
             <span class="brand-mark__sub">v0.3.0 · :8102 · crm_db</span>
           </div>
           <button id="sidebar-close" class="btn btn--ghost btn--sm mobile-menu-btn" type="button" aria-label="Закрити меню">
-            ✕
+            <span class="icon-slot" data-icon="close" data-size="15"></span>
           </button>
         </div>
 
@@ -82,49 +91,94 @@
             </div>
             <div class="nav-list">
               <button class="nav-item is-active" data-view="dashboard" type="button">
-                <span class="nav-item__left"><span class="nav-item__icon">◈</span><span>Дашборд</span></span>
+                <span class="nav-item__left">
+                  <span class="nav-item__icon" data-icon="dashboard"></span>
+                  <span>Огляд</span>
+                </span>
+              </button>
+              <button class="nav-item" data-view="orders" type="button">
+                <span class="nav-item__left">
+                  <span class="nav-item__icon" data-icon="orders"></span>
+                  <span>Замовлення</span>
+                </span>
+                <span id="nav-count-orders" class="nav-item__count hidden">0</span>
               </button>
               <button class="nav-item" data-view="customers" type="button">
-                <span class="nav-item__left"><span class="nav-item__icon">◎</span><span>Клієнти 360°</span></span>
+                <span class="nav-item__left">
+                  <span class="nav-item__icon" data-icon="customers"></span>
+                  <span>Клієнти 360°</span>
+                </span>
                 <span id="nav-count-customers" class="nav-item__count hidden">0</span>
               </button>
               <button class="nav-item" data-view="tickets" type="button">
-                <span class="nav-item__left"><span class="nav-item__icon">✉</span><span>Тікети підтримки</span></span>
+                <span class="nav-item__left">
+                  <span class="nav-item__icon" data-icon="tickets"></span>
+                  <span>Тікети підтримки</span>
+                </span>
                 <span id="nav-count-tickets" class="nav-item__count nav-item__count--alert hidden">0</span>
               </button>
               <button class="nav-item" data-view="back_in_stock" type="button">
-                <span class="nav-item__left"><span class="nav-item__icon">↻</span><span>Back-in-Stock</span></span>
+                <span class="nav-item__left">
+                  <span class="nav-item__icon" data-icon="refresh"></span>
+                  <span>Back-in-Stock</span>
+                </span>
                 <span id="nav-count-bis" class="nav-item__count hidden">0</span>
-              </button>
-              <button class="nav-item" data-view="communications" type="button">
-                <span class="nav-item__left"><span class="nav-item__icon">≋</span><span>Комунікації</span></span>
               </button>
             </div>
           </div>
 
           <div>
             <div class="nav-group__label">
-              <span>Комерція і процеси</span>
+              <span>Комерція</span>
             </div>
             <div class="nav-list">
               <button class="nav-item" data-view="deals" type="button">
-                <span class="nav-item__left"><span class="nav-item__icon">▦</span><span>Воронки й Угоди</span></span>
+                <span class="nav-item__left">
+                  <span class="nav-item__icon" data-icon="deals"></span>
+                  <span>Воронка угод</span>
+                </span>
                 <span id="nav-count-deals" class="nav-item__count hidden">0</span>
               </button>
               <button class="nav-item" data-view="companies" type="button">
-                <span class="nav-item__left"><span class="nav-item__icon">◫</span><span>B2B Компанії</span></span>
+                <span class="nav-item__left">
+                  <span class="nav-item__icon" data-icon="companies"></span>
+                  <span>Компанії B2B</span>
+                </span>
                 <span id="nav-count-companies" class="nav-item__count hidden">0</span>
               </button>
               <button class="nav-item" data-view="tasks" type="button">
-                <span class="nav-item__left"><span class="nav-item__icon">☑</span><span>Задачі й SLA</span></span>
+                <span class="nav-item__left">
+                  <span class="nav-item__icon" data-icon="tasks"></span>
+                  <span>Задачі й SLA</span>
+                </span>
                 <span id="nav-count-tasks" class="nav-item__count nav-item__count--alert hidden">0</span>
               </button>
+            </div>
+          </div>
+
+          <div>
+            <div class="nav-group__label">
+              <span>Система</span>
+            </div>
+            <div class="nav-list">
               <button class="nav-item" data-view="catalog" type="button">
-                <span class="nav-item__left"><span class="nav-item__icon">⬡</span><span>Каталог PIM (RO)</span></span>
+                <span class="nav-item__left">
+                  <span class="nav-item__icon" data-icon="catalog"></span>
+                  <span>Каталог (RO)</span>
+                </span>
                 <span id="nav-count-catalog" class="nav-item__count hidden">0</span>
               </button>
+              <button class="nav-item" data-view="communications" type="button">
+                <span class="nav-item__left">
+                  <span class="nav-item__icon" data-icon="mail"></span>
+                  <span>Комунікації</span>
+                </span>
+              </button>
               <button class="nav-item" data-view="settings" type="button">
-                <span class="nav-item__left"><span class="nav-item__icon">⚙</span><span>Команди й Шаблони</span></span>
+                <span class="nav-item__left">
+                  <span class="nav-item__icon" data-icon="settings"></span>
+                  <span>Команди й Шаблони</span>
+                </span>
               </button>
             </div>
           </div>
@@ -139,11 +193,18 @@
             </div>
           </div>
           <div class="sidebar__links">
-            <a id="store-back-link" class="sidebar__ext-link" href="/" target="_blank" rel="noopener noreferrer">Store ↗</a>
-            <a id="bank-back-link" class="sidebar__ext-link" href="/" target="_blank" rel="noopener noreferrer">Bank ↗</a>
+            <a id="store-back-link" class="sidebar__ext-link" href="/" target="_blank" rel="noopener noreferrer">
+              <span>Store</span>
+              <span class="icon-slot" data-icon="arrow-up-right" data-size="12"></span>
+            </a>
+            <a id="bank-back-link" class="sidebar__ext-link" href="/" target="_blank" rel="noopener noreferrer">
+              <span>Bank</span>
+              <span class="icon-slot" data-icon="arrow-up-right" data-size="12"></span>
+            </a>
           </div>
           <button id="btn-logout" class="btn btn--sidebar btn--sm" type="button">
-            Вийти з CRM
+            <span class="icon-slot" data-icon="logout" data-size="14"></span>
+            <span>Вийти з CRM</span>
           </button>
         </div>
       </aside>
@@ -152,24 +213,26 @@
         <header class="topbar">
           <div class="topbar__left">
             <button id="mobile-menu-open" class="btn btn--outline btn--sm mobile-menu-btn" type="button" aria-label="Меню">
-              ☰
+              <span class="icon-slot" data-icon="menu" data-size="16"></span>
             </button>
             <div class="topbar__title-group">
-              <h1 id="view-title" class="topbar__title">Дашборд</h1>
+              <h1 id="view-title" class="topbar__title">Огляд</h1>
               <span id="view-subtitle" class="topbar__sub">Операційний центр CORPUS CRM</span>
             </div>
           </div>
 
           <div class="topbar__actions">
             <button id="btn-cmd-open" class="cmd-trigger" type="button">
+              <span class="icon-slot" data-icon="search" data-size="14"></span>
               <span>Швидкий пошук клієнтів і розділів...</span>
               <span class="kbd">⌘K</span>
             </button>
-            <button id="btn-theme-toggle" class="btn btn--outline btn--sm" type="button" title="Перемкнути світлу/темну тему">
-              Темна
+            <button id="btn-theme-toggle" class="btn btn--outline btn--sm" type="button" title="Перемкнути темну/світлу тему">
+              Світла
             </button>
             <button id="btn-refresh" class="btn btn--outline btn--sm" type="button">
-              Оновити
+              <span class="icon-slot" data-icon="refresh" data-size="14"></span>
+              <span>Оновити</span>
             </button>
           </div>
         </header>
@@ -187,7 +250,7 @@
             <h2 id="drawer-title">Клієнт</h2>
           </div>
           <button id="drawer-close" class="btn btn--ghost btn--sm" type="button" aria-label="Закрити картку">
-            ✕
+            <span class="icon-slot" data-icon="close" data-size="16"></span>
           </button>
         </div>
         <div id="drawer-body" class="drawer__body"></div>

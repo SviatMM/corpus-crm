@@ -89,6 +89,11 @@ def _cleanup_order_markers(cur, event_ids: list[str], order_ids: list[int]) -> N
             "DELETE FROM processed_events WHERE event_id = ANY(%s::uuid[])",
             (all_ids,),
         )
+    if order_ids:
+        cur.execute(
+            "DELETE FROM crm_orders WHERE external_order_id = ANY(%s)",
+            (order_ids,),
+        )
 
 
 def test_c03_cold_lead_email_collision_merges_atomically() -> None:

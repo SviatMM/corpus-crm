@@ -2,7 +2,7 @@
 
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -199,3 +199,51 @@ class BackfillSyncRequest(StrictBaseModel):
     """Пакетний запит синхронізації клієнтів і LTV із store_db."""
 
     customers: list[BackfillCustomerItem] = Field(max_length=1000)
+
+
+class BackfillOrderItem(StrictBaseModel):
+    """Знімок одного історичного замовлення для CQRS-проєкції crm_orders."""
+
+    external_order_id: int = Field(gt=0)
+    external_user_id: int | None = Field(default=None, gt=0)
+    customer_email: str = Field(default="", max_length=254)
+    customer_name: str | None = Field(default=None, max_length=200)
+    status: str = Field(min_length=1, max_length=40)
+    payment_status: str = Field(default="pending", min_length=1, max_length=32)
+    channel: str = Field(default="web", min_length=1, max_length=32)
+    total: Decimal = Field(
+        default=Decimal("0.00"),
+        ge=Decimal("0.00"),
+        le=Decimal("9999999999.99"),
+        allow_inf_nan=False,
+    )
+    tracking_number: str | None = Field(default=None, max_length=120)
+    items_summary: list[dict[str, Any]] = Field(default_factory=list, max_length=100)
+    ordered_at: datetime | None = None
+
+    @field_validator("customer_email")
+    @classmethod
+    def normalize_customer_email(cls, value: str) -> str:
+        """Нормалізувати email клієнта замовлення до нижнього регістру."""
+        return value.strip().lower()
+
+    @field_validator("status")
+    @classmethod
+    def normalize_status(cls, value: str) -> str:
+        """Очистити й перевірити непорожність статусу замовлення."""
+        clean = value.strip().lower()
+        if not clean:
+            raise ValueError("Статус замовлення не може бути порожнім")
+        return clean
+
+    @field_validator("ordered_at")
+    @classmethod
+    def normalize_ordered_at(cls, value: datetime | None) -> datetime | None:
+        """Нормалізувати часову мітку оформлення замовлення до UTC."""
+        return _ensure_utc(value)
+
+
+class OrdersBackfillSyncRequest(StrictBaseModel):
+    """Пакетний запит ідемпотентного backfill замовлень із store_db у crm_orders."""
+
+    orders: list[BackfillOrderItem] = Field(max_length=1000)

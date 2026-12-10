@@ -308,6 +308,41 @@ CREATE TABLE IF NOT EXISTS crm_catalog_variants (
     synced_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS crm_orders (
+    id BIGSERIAL PRIMARY KEY,
+    external_order_id BIGINT UNIQUE NOT NULL
+        CONSTRAINT chk_crm_orders_ext_id CHECK (external_order_id > 0),
+    customer_id BIGINT REFERENCES crm_customers(id) ON DELETE SET NULL,
+    customer_email TEXT NOT NULL DEFAULT ''
+        CONSTRAINT chk_crm_orders_email CHECK (char_length(customer_email) <= 254),
+    status TEXT NOT NULL
+        CONSTRAINT chk_crm_orders_status CHECK (
+            btrim(status) <> '' AND char_length(status) <= 40
+        ),
+    payment_status TEXT NOT NULL DEFAULT 'pending'
+        CONSTRAINT chk_crm_orders_payment_status CHECK (
+            payment_status IN (
+                'pending', 'paid', 'failed', 'refunded', 'cancelled', 'expired'
+            )
+        ),
+    channel TEXT NOT NULL DEFAULT 'web'
+        CONSTRAINT chk_crm_orders_channel CHECK (
+            channel IN ('web', 'pos', 'phone', 'storefront', 'showroom', 'b2b', 'other')
+        ),
+    total NUMERIC(12, 2) NOT NULL DEFAULT 0.00
+        CONSTRAINT chk_crm_orders_total CHECK (total >= 0),
+    tracking_number TEXT
+        CONSTRAINT chk_crm_orders_tracking CHECK (
+            tracking_number IS NULL OR char_length(tracking_number) <= 120
+        ),
+    items_summary JSONB NOT NULL DEFAULT '[]'::jsonb
+        CONSTRAINT chk_crm_orders_items_array CHECK (
+            jsonb_typeof(items_summary) = 'array'
+        ),
+    ordered_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- ============================================================================
 -- ДОМЕН 4 · КАСТОМНІ ВОРОНКИ ПРОДАЖІВ І УГОДИ (HUBSPOT PIPELINES, 5 таблиць)
 -- ============================================================================
@@ -778,6 +813,9 @@ ALTER TABLE crm_communications
 ALTER TABLE back_in_stock_subscriptions
     ADD COLUMN IF NOT EXISTS crm_variant_id BIGINT REFERENCES crm_catalog_variants(id) ON DELETE SET NULL;
 
+ALTER TABLE crm_deals
+    ADD COLUMN IF NOT EXISTS external_order_id BIGINT;
+
 DO $$
 BEGIN
     -- Розширюємо дозволені ролі операторів і додаємо FK на crm_roles
@@ -1020,8 +1058,15 @@ CREATE INDEX IF NOT EXISTS idx_crm_deals_customer
     ON crm_deals (customer_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_crm_deals_company
     ON crm_deals (company_id) WHERE company_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_crm_deals_ext_order
+CREATE UNIQUE INDEX IF NOT EXISTS idx_crm_deals_external_order
     ON crm_deals (external_order_id) WHERE external_order_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_crm_orders_customer
+    ON crm_orders (customer_id, ordered_at DESC)
+    WHERE customer_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_crm_orders_status
+    ON crm_orders (status, ordered_at DESC);
+CREATE INDEX IF NOT EXISTS idx_crm_orders_ordered_at
+    ON crm_orders (ordered_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_crm_deal_items_deal
     ON crm_deal_items (deal_id);
 CREATE INDEX IF NOT EXISTS idx_crm_deal_items_variant

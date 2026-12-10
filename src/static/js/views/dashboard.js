@@ -32,6 +32,12 @@ export async function renderDashboardView(container, ctx) {
 
   const kpis = [
     {
+      label: "Замовлення (RO)",
+      value: String(ov.orders_ro_count ?? 0),
+      sub: "CQRS-проєкція store_db + POS",
+      target: "orders",
+    },
+    {
       label: "Клієнти у CRM",
       value: String(ov.total_customers ?? customers.length),
       sub: `VIP: ${ov.vip_customers ?? 0} (${vipShare}%)`,
@@ -44,28 +50,22 @@ export async function renderDashboardView(container, ctx) {
       target: "customers",
     },
     {
+      label: "Воронка угод",
+      value: formatMoney(ov.open_deals_amount),
+      sub: `Відкритих угод: ${ov.open_deals ?? 0} · B2B: ${ov.companies_count ?? 0}`,
+      target: "deals",
+    },
+    {
       label: "Відкриті тікети",
       value: String(ov.open_tickets ?? 0),
       sub: `Усього звернень: ${ov.total_tickets ?? tickets.length}`,
       target: "tickets",
     },
     {
-      label: "Back-in-Stock",
-      value: String(ov.active_back_in_stock ?? 0),
-      sub: `Уже сповіщено: ${ov.notified_back_in_stock ?? 0}`,
-      target: "back_in_stock",
-    },
-    {
-      label: "Комунікації / Outbox",
-      value: String(ov.communications_sent ?? comms.length),
-      sub: `Оброблено подій: ${ov.processed_events_count ?? 0}`,
-      target: "communications",
-    },
-    {
-      label: "Воронки продажів",
-      value: "3 воронки",
-      sub: "16 етапів · VIP / B2B / Pre-Order",
-      target: "deals",
+      label: "Задачі й SLA",
+      value: String(ov.open_tasks ?? 0),
+      sub: `Прострочено SLA: ${ov.overdue_tasks ?? 0} · Комунік.: ${ov.communications_sent ?? comms.length}`,
+      target: "tasks",
     },
   ];
 

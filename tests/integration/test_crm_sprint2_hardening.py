@@ -582,6 +582,10 @@ def test_vip_promotion_persists_durable_outbox_across_all_three_paths(
                     "DELETE FROM processed_events WHERE event_id = ANY(%s::uuid[])",
                     (created_event_ids,),
                 )
+            cur.execute(
+                "DELETE FROM crm_orders WHERE external_order_id = %s",
+                (order_id_1,),
+            )
             cur.execute("DELETE FROM crm_operators WHERE id = %s", (op_id,))
 
 
@@ -873,6 +877,10 @@ def test_core_service_customer_360_events_notes_and_search_live() -> None:
             cur.execute(
                 "DELETE FROM processed_events WHERE event_id = ANY(%s::uuid[])",
                 (all_event_ids,),
+            )
+            cur.execute(
+                "DELETE FROM crm_orders WHERE external_order_id = %s",
+                (order_id,),
             )
             cur.execute("DELETE FROM crm_operators WHERE id = %s", (op_id,))
 

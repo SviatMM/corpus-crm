@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import queue
+import re
 import threading
 import time
 from collections.abc import Iterator
@@ -14,10 +15,16 @@ from pathlib import Path
 from typing import Any
 
 import psycopg
+from psycopg import sql as psycopg_sql
 from psycopg.rows import dict_row
 
 from config import crm_settings
 from crypto import hash_password
+from logging_setup import (
+    get_slow_sql_threshold_ms,
+    is_sql_info_suppressed,
+    record_sql_execution,
+)
 
 _PsycopgConnectionPool: Any | None
 try:
@@ -235,21 +242,72 @@ SEED_CRM_TEMPLATES: tuple[tuple[str, str, str, str, str], ...] = (
 )
 
 
+_SQL_LITERAL_RE = re.compile(r"Literal\([^)]*\)")
+_SQL_PASSWORD_RE = re.compile(r"(?i)(\bPASSWORD\s+)'(?:''|[^'])*'")
+
+
+def _redact_composed(node: Any) -> Any:
+    """Замінити вузли psycopg.sql.Literal на безпечний маркер [REDACTED]."""
+    if isinstance(node, psycopg_sql.Literal):
+        return psycopg_sql.SQL("[REDACTED]")
+    if isinstance(node, psycopg_sql.Composed):
+        return psycopg_sql.Composed([_redact_composed(part) for part in node])
+    return node
+
+
+def _sanitize_sql_for_log(query: Any) -> str:
+    """Нормалізувати SQL і замаскувати Literal/PASSWORD перед записом у лог."""
+    if isinstance(query, bytes):
+        raw_str = query.decode("utf-8", errors="replace")
+    else:
+        raw_str = str(_redact_composed(query))
+    compact = " ".join(raw_str.split())
+    redacted = _SQL_LITERAL_RE.sub("Literal([REDACTED])", compact)
+    redacted = _SQL_PASSWORD_RE.sub(r"\1'[REDACTED]'", redacted)
+    if len(redacted) > 180:
+        return f"{redacted[:177]}..."
+    return redacted
+
+
 class CrmTracingCursor(psycopg.Cursor):
-    """Курсор psycopg із безпечним логуванням шаблонів SQL у crm_db (без PII)."""
+    """Курсор psycopg із ContextVar-метриками SQL та логуванням без PII."""
 
     def execute(self, query, params=None, *, prepare=None, binary=False):
-        """Виконати SQL-запит у crm_db і залогувати тривалість виконання."""
-        # 1. Заміряємо час виконання SQL-запиту
+        """Виконати SQL-запит у crm_db, оновити лічильники запиту й залогувати."""
+        # 1. Заміряємо час виконання SQL-запиту і додаємо до контексту запиту
         started = time.perf_counter()
         result = super().execute(query, params, prepare=prepare, binary=binary)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
+        request_id, _, _ = record_sql_execution(elapsed_ms)
 
-        # 2. Логуємо лише шаблон SQL без значень параметрів
-        sql_text = " ".join(str(query).split())
-        if len(sql_text) > 180:
-            sql_text = f"{sql_text[:177]}..."
-        sql_logger.info("[CRM-SQL] %.1fms | %s", elapsed_ms, sql_text)
+        # 2. Форматуємо лише шаблон SQL без значень параметрів і паролів
+        slow_threshold = get_slow_sql_threshold_ms()
+        should_warn = elapsed_ms >= slow_threshold
+        should_log_info = crm_settings.log_sql and not is_sql_info_suppressed()
+        if should_warn or should_log_info:
+            sql_text = _sanitize_sql_for_log(query)
+            if should_warn:
+                sql_logger.warning(
+                    "[CRM SQL SLOW] [req=%s] %.1fms | %s",
+                    request_id,
+                    elapsed_ms,
+                    sql_text,
+                    extra={
+                        "request_id": request_id,
+                        "elapsed_ms": round(elapsed_ms, 2),
+                    },
+                )
+            elif should_log_info:
+                sql_logger.info(
+                    "[CRM SQL] [req=%s] %.1fms | %s",
+                    request_id,
+                    elapsed_ms,
+                    sql_text,
+                    extra={
+                        "request_id": request_id,
+                        "elapsed_ms": round(elapsed_ms, 2),
+                    },
+                )
         return result
 
 
@@ -362,15 +420,12 @@ class _FallbackConnectionPool:
 
 def _build_connect_kwargs() -> dict[str, Any]:
     """Сформувати параметри psycopg.connect із dict_row і жорсткими таймаутами."""
-    # 1. Завжди примусово задаємо lock_timeout=5s та statement_timeout=15s
-    kwargs: dict[str, Any] = {
+    # 1. Завжди примусово задаємо lock_timeout=5s, statement_timeout=15s і SQL-метрики
+    return {
         "row_factory": dict_row,
         "options": CRM_DB_OPTIONS,
+        "cursor_factory": CrmTracingCursor,
     }
-    # 2. За потреби додаємо безпечне SQL-трасування без PII-параметрів
-    if crm_settings.log_sql:
-        kwargs["cursor_factory"] = CrmTracingCursor
-    return kwargs
 
 
 def get_crm_pool() -> Any:

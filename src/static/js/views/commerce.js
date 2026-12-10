@@ -2,6 +2,7 @@
 
 import { crmApi } from "../api.js";
 import { el, formatDate, formatMoney, priorityPill, showToast } from "../dom.js";
+import { createIcon } from "../icons.js";
 import { crmState } from "../state.js";
 
 /* --- 1. ВОРОНКИ Й УГОДИ (КАНБАН + ПОЗИЦІЇ SKU + АУДИТ ЕТАПІВ) --- */
@@ -91,18 +92,18 @@ export async function renderDealsView(container, ctx) {
             el("span", { className: "badge-row" }, [
               el("span", {
                 className: "kanban-dot",
-                style: { backgroundColor: st.color_hex || "#64748b" },
+                style: { backgroundColor: st.color_hex || "var(--muted)" },
               }),
               st.name,
             ]),
             el("span", { className: "pill tabular", text: String(stageDeals.length) }),
           ]),
+          el("div", { className: "kanban-col__sum tabular", text: formatMoney(stageSum) }),
           el("div", { className: "badge-row" }, [
             el("span", { className: "pill", text: `${st.win_probability}% win` }),
             st.sla_hours
               ? el("span", { className: "pill pill--warn", text: `SLA ${st.sla_hours}h` })
               : el("span", { className: "pill", text: st.stage_type }),
-            el("span", { className: "muted tabular", text: formatMoney(stageSum) }),
           ]),
         ]),
         el(
@@ -110,7 +111,12 @@ export async function renderDealsView(container, ctx) {
           { className: "kanban-col__body" },
           stageDeals.length
             ? stageDeals.map((d) => buildDealCard(d, stages, detailWrap, ctx))
-            : [el("div", { className: "empty-state", text: "Угод на етапі немає" })],
+            : [
+                el("div", { className: "empty-state" }, [
+                  createIcon("deals", { size: 18 }),
+                  el("span", { text: "Угод на етапі немає" }),
+                ]),
+              ],
         ),
       ]);
     }),
@@ -171,14 +177,25 @@ function buildDealCard(deal, stages, detailWrap, ctx) {
   });
 
   return el("div", { className: "deal-card" }, [
-    el("strong", { text: deal.title }),
-    el("div", {
-      className: "muted",
-      text: `${deal.customer_name}${deal.company_name ? ` · ${deal.company_name}` : ""}`,
-    }),
-    el("div", { className: "badge-row" }, [
-      el("strong", { className: "tabular", text: formatMoney(deal.amount) }),
-      priorityPill(deal.priority),
+    el("div", { className: "deal-card__title", text: deal.title }),
+    el("div", { className: "muted" }, [
+      el("button", {
+        className: "link-btn",
+        text: deal.customer_name,
+        attrs: { type: "button" },
+        on: { click: () => ctx.openCustomer360(deal.customer_id) },
+      }),
+      deal.company_name ? ` · ${deal.company_name}` : "",
+    ]),
+    el("div", { className: "deal-card__amount-row" }, [
+      el("strong", { className: "deal-card__amount tabular", text: formatMoney(deal.amount) }),
+      el("div", { className: "badge-row" }, [
+        deal.external_order_id
+          ? el("span", { className: "pill pill--vip mono", text: `#${deal.external_order_id}` })
+          : null,
+        el("span", { className: "pill tabular", text: `${deal.items_count || 0} SKU` }),
+        priorityPill(deal.priority),
+      ]),
     ]),
     el("div", { className: "form-stack" }, [stageMover, detailBtn]),
   ]);
@@ -337,17 +354,20 @@ async function mountDealDetailPanel(detailWrap, dealId, ctx) {
       },
     });
 
-    const closeBtn = el("button", {
-      className: "btn btn--ghost btn--sm",
-      text: "Закрити ✕",
-      attrs: { type: "button" },
-      on: {
-        click: () => {
-          crmState.selectedDealId = null;
-          detailWrap.classList.add("hidden");
+    const closeBtn = el(
+      "button",
+      {
+        className: "btn btn--ghost btn--sm",
+        attrs: { type: "button" },
+        on: {
+          click: () => {
+            crmState.selectedDealId = null;
+            detailWrap.classList.add("hidden");
+          },
         },
       },
-    });
+      ["Закрити", createIcon("close", { size: 13 })],
+    );
 
     detailWrap.replaceChildren(
       el("div", { className: "form-stack" }, [
@@ -377,18 +397,21 @@ async function mountDealDetailPanel(detailWrap, dealId, ctx) {
                   ]),
                   el("div", { className: "badge-row" }, [
                     el("strong", { className: "tabular", text: formatMoney(it.line_total) }),
-                    el("button", {
-                      className: "btn btn--ghost btn--sm",
-                      text: "✕",
-                      attrs: { type: "button", title: "Видалити позицію" },
-                      on: {
-                        click: async () => {
-                          await crmApi.deleteDealItem(deal.id, it.id);
-                          showToast("Позицію видалено");
-                          await ctx.reloadView();
+                    el(
+                      "button",
+                      {
+                        className: "btn btn--ghost btn--sm",
+                        attrs: { type: "button", title: "Видалити позицію", "aria-label": "Видалити позицію" },
+                        on: {
+                          click: async () => {
+                            await crmApi.deleteDealItem(deal.id, it.id);
+                            showToast("Позицію видалено");
+                            await ctx.reloadView();
+                          },
                         },
                       },
-                    }),
+                      [createIcon("close", { size: 13 })],
+                    ),
                   ]),
                 ]),
               ),
@@ -617,24 +640,27 @@ export async function renderTasksView(container, ctx) {
     ),
   );
 
-  const escalateBtn = el("button", {
-    className: "btn btn--outline btn--sm",
-    text: "⚡ Ескалувати прострочені",
-    attrs: { type: "button" },
-    on: {
-      click: async () => {
-        escalateBtn.disabled = true;
-        try {
-          const out = await crmApi.escalateOverdueTasks();
-          showToast(`Ескаловано прострочених задач: ${out.escalated_count}`);
-          await ctx.reloadView();
-        } catch (err) {
-          showToast(err.message);
-          escalateBtn.disabled = false;
-        }
+  const escalateBtn = el(
+    "button",
+    {
+      className: "btn btn--outline btn--sm",
+      attrs: { type: "button" },
+      on: {
+        click: async () => {
+          escalateBtn.disabled = true;
+          try {
+            const out = await crmApi.escalateOverdueTasks();
+            showToast(`Ескаловано прострочених задач: ${out.escalated_count}`);
+            await ctx.reloadView();
+          } catch (err) {
+            showToast(err.message);
+            escalateBtn.disabled = false;
+          }
+        },
       },
     },
-  });
+    [createIcon("bolt", { size: 14 }), "Ескалувати прострочені"],
+  );
 
   const formWrap = el("div", { className: "panel hidden" });
   const titleIn = el("input", { className: "input", attrs: { placeholder: "Назва задачі *" } });
@@ -767,19 +793,22 @@ export async function renderTasksView(container, ctx) {
                 ]),
                 el("td", {}, [
                   task.status !== "done"
-                    ? el("button", {
-                        className: "btn btn--outline btn--sm",
-                        text: "✓ Виконати",
-                        attrs: { type: "button" },
-                        on: {
-                          click: async () => {
-                            await crmApi.updateTask(task.id, { status: "done" });
-                            showToast("Задачу виконано");
-                            await ctx.reloadView();
+                    ? el(
+                        "button",
+                        {
+                          className: "btn btn--outline btn--sm",
+                          attrs: { type: "button" },
+                          on: {
+                            click: async () => {
+                              await crmApi.updateTask(task.id, { status: "done" });
+                              showToast("Задачу виконано");
+                              await ctx.reloadView();
+                            },
                           },
                         },
-                      })
-                    : el("span", { className: "muted", text: formatDate(task.completed_at) }),
+                        [createIcon("check", { size: 13 }), "Виконати"],
+                      )
+                    : el("span", { className: "muted tabular", text: formatDate(task.completed_at) }),
                 ]),
               ]),
             ),
@@ -982,7 +1011,7 @@ export async function renderSettingsView(container, ctx) {
             el("div", { className: "badge-row" }, [
               el("span", {
                 className: "kanban-dot",
-                style: { backgroundColor: tg.color_hex || "#6b7280" },
+                style: { backgroundColor: tg.color_hex || "var(--muted)" },
               }),
               el("strong", { text: tg.name }),
               el("span", { className: "muted mono", text: `#${tg.slug}` }),

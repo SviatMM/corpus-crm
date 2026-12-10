@@ -20,6 +20,7 @@ from crypto import (
     verify_password_dummy,
 )
 from db import escape_ilike, get_crm_connection, money_float, require_row
+from logging_setup import get_request_id
 from schemas import (
     BackfillSyncRequest,
     CustomerNoteCreateRequest,
@@ -27,6 +28,7 @@ from schemas import (
     InternalBackInStockRequest,
     InternalTicketCreateRequest,
     InternalTicketReplyRequest,
+    OrdersBackfillSyncRequest,
     TicketUpdateRequest,
 )
 
@@ -37,6 +39,25 @@ _ORDER_STATE_NAMESPACE = uuid.UUID("7c8b2e5a-4f10-4b88-9b71-2a3d4e5f6a7b")
 _ORDER_STATE_SOURCE = "corpus_crm_order_state"
 _MAX_FAILED_LOGIN_ATTEMPTS = 5
 _FAST_WEBHOOK_TIMEOUT_SECONDS = 3.0
+_VIP_CONCIERGE_DEAL_THRESHOLD = Decimal("15000.00")
+_ORDER_PROJECTION_EVENTS = frozenset(
+    {
+        "order.created",
+        "order.pos_created",
+        "order.status_updated",
+        "order.cancelled",
+        "order.refunded",
+        "order.expired",
+        "payment.succeeded",
+        "payment.failed",
+    }
+)
+_VALID_ORDER_CHANNELS = frozenset(
+    {"web", "pos", "phone", "storefront", "showroom", "b2b", "other"}
+)
+_VALID_PAYMENT_STATUSES = frozenset(
+    {"pending", "paid", "failed", "refunded", "cancelled", "expired"}
+)
 
 
 class CrmError(Exception):
@@ -174,17 +195,22 @@ def deliver_outbox_webhook(
         raw_body, timestamp, crm_settings.webhook_secret
     )
 
-    # 2. Виконуємо HTTP POST без системного проксі з явним таймаутом
+    # 2. Виконуємо HTTP POST без системного проксі з явним таймаутом та X-Request-ID
+    headers = {
+        "Content-Type": "application/json",
+        "X-Corpus-Crm-Timestamp": timestamp,
+        "X-Corpus-Crm-Signature": signature,
+    }
+    request_id = get_request_id()
+    if request_id and request_id != "-":
+        headers["X-Request-ID"] = request_id
+
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     req = urllib.request.Request(
         target_url,
         data=raw_body,
         method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "X-Corpus-Crm-Timestamp": timestamp,
-            "X-Corpus-Crm-Signature": signature,
-        },
+        headers=headers,
     )
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -507,6 +533,349 @@ def _upsert_customer_in_tx(
         ) from exc
 
 
+def _normalize_order_channel(raw: object) -> str:
+    """Привести канал оформлення замовлення до допустимого значення chk_crm_orders."""
+    clean = str(raw or "").strip().lower()
+    if clean == "store":
+        return "storefront"
+    if clean in _VALID_ORDER_CHANNELS:
+        return clean
+    return "web"
+
+
+def _normalize_payment_status(raw: object, *, fallback: str = "pending") -> str:
+    """Нормалізувати статус оплати замовлення для Read-Only проєкції crm_orders."""
+    clean = str(raw or "").strip().lower()
+    mapping = {
+        "succeeded": "paid",
+        "completed": "paid",
+        "authorized": "pending",
+        "unpaid": "pending",
+        "declined": "failed",
+        "error": "failed",
+    }
+    normalized = mapping.get(clean, clean)
+    if normalized in _VALID_PAYMENT_STATUSES:
+        return normalized
+    return fallback
+
+
+def _parse_positive_int(raw: object) -> int | None:
+    """Безпечно розпарсити додатний цілий ID (наприклад external_order_id)."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        parsed = int(str(raw).strip())
+    except ValueError:
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _parse_optional_timestamp(raw: object) -> datetime | None:
+    """Безпечно розпарсити ISO-дату або datetime до timezone-aware UTC."""
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return _ensure_utc(raw)
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return _ensure_utc(parsed)
+
+
+def _format_crm_order_row(row: dict) -> dict:
+    """Відформатувати рядок Read-Only проєкції crm_orders у JSON-словник."""
+    raw_items = row.get("items_summary")
+    items = list(raw_items) if isinstance(raw_items, list) else []
+    return {
+        "id": int(row["id"]),
+        "external_order_id": int(row["external_order_id"]),
+        "customer_id": row.get("customer_id"),
+        "customer_name": row.get("customer_name"),
+        "customer_email": str(row.get("customer_email") or ""),
+        "customer_tier": row.get("customer_tier"),
+        "status": str(row["status"]),
+        "payment_status": str(row["payment_status"]),
+        "channel": str(row["channel"]),
+        "total": money_float(row["total"]),
+        "tracking_number": row.get("tracking_number"),
+        "items_summary": items,
+        "ordered_at": row["ordered_at"].isoformat(),
+        "updated_at": row["updated_at"].isoformat(),
+    }
+
+
+def _upsert_crm_order_in_tx(
+    cur,
+    *,
+    external_order_id: int,
+    customer_id: int | None,
+    customer_email: str,
+    status: str,
+    payment_status: str,
+    channel: str,
+    total: Decimal,
+    tracking_number: str | None = None,
+    items_summary: list[dict] | None = None,
+    ordered_at: datetime | None = None,
+    force_payment_status: bool = False,
+    preserve_existing_ordered_at: bool = True,
+) -> None:
+    """Ідемпотентно оновити або створити Read-Only запис замовлення у crm_orders."""
+    # 1. Нормалізуємо вхідні поля до суворих обмежень chk_crm_orders_*
+    clean_email = customer_email.strip().lower()[:254]
+    clean_status = (status.strip().lower() or "pending")[:40]
+    clean_payment = _normalize_payment_status(payment_status)
+    clean_channel = _normalize_order_channel(channel)
+    clean_total = max(
+        Decimal("0.00"),
+        Decimal(str(total)).quantize(_TWO_DP, rounding=ROUND_HALF_UP),
+    )
+    clean_tracking = (
+        tracking_number.strip()[:120]
+        if isinstance(tracking_number, str) and tracking_number.strip()
+        else None
+    )
+    clean_items = list(items_summary) if isinstance(items_summary, list) else []
+    eff_ordered_at = _ensure_utc(ordered_at) or datetime.now(UTC)
+
+    # 2. Виконуємо ідемпотентний UPSERT за унікальним external_order_id
+    cur.execute(
+        """
+        INSERT INTO crm_orders (
+            external_order_id, customer_id, customer_email, status,
+            payment_status, channel, total, tracking_number,
+            items_summary, ordered_at, updated_at
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, now())
+        ON CONFLICT (external_order_id) DO UPDATE
+        SET customer_id = COALESCE(EXCLUDED.customer_id, crm_orders.customer_id),
+            customer_email = CASE
+                WHEN EXCLUDED.customer_email <> '' THEN EXCLUDED.customer_email
+                ELSE crm_orders.customer_email
+            END,
+            status = EXCLUDED.status,
+            payment_status = CASE
+                WHEN %s THEN EXCLUDED.payment_status
+                WHEN EXCLUDED.payment_status <> 'pending'
+                     OR crm_orders.payment_status = 'pending'
+                    THEN EXCLUDED.payment_status
+                ELSE crm_orders.payment_status
+            END,
+            channel = COALESCE(NULLIF(EXCLUDED.channel, ''), crm_orders.channel),
+            total = CASE
+                WHEN EXCLUDED.total > 0 OR crm_orders.total = 0 THEN EXCLUDED.total
+                ELSE crm_orders.total
+            END,
+            tracking_number = COALESCE(
+                EXCLUDED.tracking_number, crm_orders.tracking_number
+            ),
+            items_summary = CASE
+                WHEN jsonb_array_length(EXCLUDED.items_summary) > 0
+                    THEN EXCLUDED.items_summary
+                ELSE crm_orders.items_summary
+            END,
+            ordered_at = CASE
+                WHEN %s THEN LEAST(crm_orders.ordered_at, EXCLUDED.ordered_at)
+                ELSE EXCLUDED.ordered_at
+            END,
+            updated_at = now()
+        """,
+        (
+            external_order_id,
+            customer_id,
+            clean_email,
+            clean_status,
+            clean_payment,
+            clean_channel,
+            clean_total,
+            clean_tracking,
+            json.dumps(clean_items, ensure_ascii=False),
+            eff_ordered_at,
+            force_payment_status,
+            preserve_existing_ordered_at,
+        ),
+    )
+
+
+def _ensure_auto_vip_concierge_deal_in_tx(
+    cur,
+    *,
+    external_order_id: int,
+    customer_id: int,
+    customer_name: str,
+    order_total: Decimal,
+) -> int | None:
+    """Ідемпотентно створити угоду VIP Concierge для замовлення >= 15 000 UAH."""
+    # 1. Перевіряємо поріг високого чеку strictly у Decimal
+    norm_total = Decimal(str(order_total)).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+    if norm_total < _VIP_CONCIERGE_DEAL_THRESHOLD or external_order_id <= 0:
+        return None
+
+    # 2. Знаходимо воронку vip_styling (або дефолтну) та її перший відкритий етап
+    cur.execute(
+        """
+        SELECT id, name
+        FROM crm_pipelines
+        WHERE is_active = TRUE
+        ORDER BY CASE
+                     WHEN code = 'vip_styling' THEN 0
+                     WHEN is_default THEN 1
+                     ELSE 2
+                 END,
+                 id ASC
+        LIMIT 1
+        """
+    )
+    pipe = cur.fetchone()
+    if pipe is None:
+        return None
+
+    cur.execute(
+        """
+        SELECT id, name
+        FROM crm_pipeline_stages
+        WHERE pipeline_id = %s AND stage_type = 'open'
+        ORDER BY sort_order ASC
+        LIMIT 1
+        """,
+        (pipe["id"],),
+    )
+    stage = cur.fetchone()
+    if stage is None:
+        return None
+
+    cur.execute(
+        """
+        SELECT id
+        FROM crm_operators
+        WHERE is_active = TRUE
+        ORDER BY CASE role WHEN 'sales_lead' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
+                 id ASC
+        LIMIT 1
+        """
+    )
+    owner_row = cur.fetchone()
+    owner_id = int(owner_row["id"]) if owner_row is not None else None
+
+    # 3. Атомарно створюємо угоду під частковим UNIQUE idx_crm_deals_external_order
+    priority = "urgent" if norm_total >= Decimal("25000.00") else "high"
+    clean_name = (customer_name or "VIP Клієнт").strip()
+    deal_title = f"VIP Concierge · Замовлення #{external_order_id} ({clean_name})"[:200]
+    cur.execute(
+        """
+        INSERT INTO crm_deals (
+            pipeline_id, stage_id, customer_id, owner_operator_id,
+            external_order_id, title, currency, amount, priority, status
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, 'UAH', %s, %s, 'open')
+        ON CONFLICT (external_order_id) WHERE external_order_id IS NOT NULL
+        DO NOTHING
+        RETURNING id
+        """,
+        (
+            pipe["id"],
+            stage["id"],
+            customer_id,
+            owner_id,
+            external_order_id,
+            deal_title,
+            norm_total,
+            priority,
+        ),
+    )
+    created = cur.fetchone()
+    if created is None:
+        return None
+
+    deal_id = int(created["id"])
+    # 4. Фіксуємо початкову історію етапу й подію в 360° Timeline клієнта
+    cur.execute(
+        """
+        INSERT INTO crm_deal_stage_history (
+            deal_id, from_stage_id, to_stage_id, changed_by_operator_id, note
+        )
+        VALUES (%s, NULL, %s, NULL, %s)
+        """,
+        (
+            deal_id,
+            stage["id"],
+            f"Авто-створено VIP Concierge для замовлення #{external_order_id}",
+        ),
+    )
+    cur.execute(
+        """
+        INSERT INTO crm_activities (
+            customer_id, deal_id, operator_id, activity_type,
+            direction, subject, details
+        )
+        VALUES (%s, %s, %s, 'order_event', 'inbound', %s, %s)
+        """,
+        (
+            customer_id,
+            deal_id,
+            owner_id,
+            f"Авто-VIP угода за замовленням #{external_order_id}"[:200],
+            (
+                f"Воронка «{pipe['name']}» · Етап «{stage['name']}» · "
+                f"Сума {norm_total} UAH"
+            ),
+        ),
+    )
+    return deal_id
+
+
+def _derive_order_projection_states(
+    event_type: str,
+    order_meta: dict,
+    payload: dict,
+) -> tuple[str, str, bool]:
+    """Визначити (status, payment_status, force_payment) з події Outbox Relay."""
+    raw_status = (
+        str(payload.get("status") or order_meta.get("status") or "").strip().lower()
+    )
+    if event_type == "order.created":
+        status = raw_status or "pending"
+        pay_status = "paid" if status == "paid" else "pending"
+        return status, pay_status, False
+    if event_type == "order.pos_created":
+        status = raw_status or "paid"
+        pay_status = (
+            "paid"
+            if status in ("paid", "packing", "shipped", "delivered")
+            else "pending"
+        )
+        return status, pay_status, pay_status == "paid"
+    if event_type == "payment.succeeded":
+        status = raw_status or "paid"
+        return status, "paid", True
+    if event_type == "payment.failed":
+        status = raw_status or "pending"
+        return status, "failed", True
+    if event_type == "order.cancelled":
+        return "cancelled", "cancelled", True
+    if event_type == "order.refunded":
+        return "refunded", "refunded", True
+    if event_type == "order.expired":
+        return "expired", "expired", True
+    if event_type == "order.status_updated":
+        status = raw_status or "pending"
+        if payload.get("mark_paid") is True or status == "paid":
+            return status, "paid", True
+        if status in ("refunded", "cancelled", "expired"):
+            return status, status, True
+        return (
+            status,
+            _normalize_payment_status(order_meta.get("payment_status")),
+            False,
+        )
+    return raw_status or "pending", "pending", False
+
+
 def _log_communication_in_tx(
     cur,
     *,
@@ -747,8 +1116,12 @@ def ingest_outbox_event(event: dict) -> dict:
     variant_meta = event.get("variant") or {}
 
     vip_webhook_target: dict | None = None
+    vip_deal_created = False
     back_in_stock_notified = 0
     communications_created = 0
+    resolved_cust: dict | None = None
+    parsed_order_id: int | None = None
+    parsed_order_total = Decimal("0.00")
 
     with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
         # 2. Дедуплікуємо подію в processed_events (захист від повторної доставки)
@@ -857,6 +1230,9 @@ def ingest_outbox_event(event: dict) -> dict:
                     400,
                 )
             order_total = parsed_total.quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+            resolved_cust = cust
+            parsed_order_id = _parse_positive_int(order_id)
+            parsed_order_total = order_total
 
             if event_type in ("order.created", "order.pos_created"):
                 if _claim_order_state_in_tx(cur, order_id, "created"):
@@ -1019,6 +1395,126 @@ def ingest_outbox_event(event: dict) -> dict:
                     paid_orders_count=paid_orders_count,
                 )
 
+        # 5b. Оновлюємо Read-Only проєкцію crm_orders і авто-VIP Concierge угоду
+        if event_type in _ORDER_PROJECTION_EVENTS:
+            raw_oid = order_meta.get("order_id") or payload.get("order_id")
+            ext_oid = parsed_order_id or _parse_positive_int(raw_oid)
+            if ext_oid is not None:
+                proj_total = parsed_order_total
+                if resolved_cust is None:
+                    fallback_raw_total = order_meta.get("total")
+                    if fallback_raw_total is None:
+                        fallback_raw_total = payload.get("total")
+                    if fallback_raw_total is not None:
+                        try:
+                            dec_t = Decimal(str(fallback_raw_total))
+                            if dec_t.is_finite() and dec_t >= Decimal("0.00"):
+                                proj_total = dec_t.quantize(
+                                    _TWO_DP, rounding=ROUND_HALF_UP
+                                )
+                        except (InvalidOperation, ValueError):
+                            proj_total = Decimal("0.00")
+
+                proj_cust_id: int | None = (
+                    int(resolved_cust["id"]) if resolved_cust is not None else None
+                )
+                proj_email = (
+                    str(resolved_cust["email"])
+                    if resolved_cust is not None
+                    else str(
+                        (
+                            customer_meta.get("email")
+                            if isinstance(customer_meta, dict)
+                            else ""
+                        )
+                        or order_meta.get("customer_email")
+                        or payload.get("customer_email")
+                        or ""
+                    )
+                    .strip()
+                    .lower()
+                )
+                proj_name = (
+                    str(resolved_cust["full_name"])
+                    if resolved_cust is not None
+                    else str(
+                        (
+                            customer_meta.get("full_name")
+                            if isinstance(customer_meta, dict)
+                            else ""
+                        )
+                        or proj_email
+                        or "VIP Клієнт"
+                    )
+                )
+                if proj_cust_id is None and proj_email:
+                    cur.execute(
+                        """
+                        SELECT id, full_name, email
+                        FROM crm_customers
+                        WHERE LOWER(email) = LOWER(%s)
+                        """,
+                        (proj_email,),
+                    )
+                    found_c = cur.fetchone()
+                    if found_c is not None:
+                        proj_cust_id = int(found_c["id"])
+                        proj_name = str(found_c["full_name"])
+                        proj_email = str(found_c["email"])
+
+                ord_status, pay_status, force_pay = _derive_order_projection_states(
+                    event_type, order_meta, payload
+                )
+                default_ch = "pos" if event_type == "order.pos_created" else "web"
+                ord_channel = (
+                    order_meta.get("channel") or payload.get("channel") or default_ch
+                )
+                ord_tracking = order_meta.get("tracking_number") or payload.get(
+                    "tracking_number"
+                )
+                raw_items = order_meta.get("items_summary") or payload.get(
+                    "items_summary"
+                )
+                ord_items = raw_items if isinstance(raw_items, list) else []
+                ord_at = _parse_optional_timestamp(
+                    order_meta.get("ordered_at")
+                    or order_meta.get("created_at")
+                    or event.get("created_at")
+                )
+
+                _upsert_crm_order_in_tx(
+                    cur,
+                    external_order_id=ext_oid,
+                    customer_id=proj_cust_id,
+                    customer_email=proj_email,
+                    status=ord_status,
+                    payment_status=pay_status,
+                    channel=str(ord_channel),
+                    total=proj_total,
+                    tracking_number=(
+                        str(ord_tracking) if ord_tracking is not None else None
+                    ),
+                    items_summary=ord_items,
+                    ordered_at=ord_at,
+                    force_payment_status=force_pay,
+                    preserve_existing_ordered_at=True,
+                )
+
+                if (
+                    event_type
+                    in ("order.created", "order.pos_created", "payment.succeeded")
+                    and proj_cust_id is not None
+                    and proj_total >= _VIP_CONCIERGE_DEAL_THRESHOLD
+                ):
+                    created_deal_id = _ensure_auto_vip_concierge_deal_in_tx(
+                        cur,
+                        external_order_id=ext_oid,
+                        customer_id=proj_cust_id,
+                        customer_name=proj_name,
+                        order_total=proj_total,
+                    )
+                    vip_deal_created = created_deal_id is not None
+
     # 6. Поза межами БД-транзакції робимо швидку спробу доставки VIP-вебхуку
     vip_webhook_delivered = False
     if vip_webhook_target is not None:
@@ -1033,6 +1529,7 @@ def ingest_outbox_event(event: dict) -> dict:
         "communications_created": communications_created,
         "vip_promoted": vip_webhook_target is not None,
         "vip_webhook_delivered": vip_webhook_delivered,
+        "vip_deal_created": vip_deal_created,
     }
 
 
@@ -1132,6 +1629,194 @@ def sync_backfill_customers(req: BackfillSyncRequest) -> dict:
     }
 
 
+def sync_backfill_orders(req: OrdersBackfillSyncRequest) -> dict:
+    """Ідемпотентно синхронізувати історичні замовлення store_db у crm_orders."""
+    synced = 0
+    linked = 0
+    vip_deals_created = 0
+
+    with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
+        # 1. Пакетно завантажуємо індекси існуючих клієнтів для прив'язки без N+1
+        ext_uids = sorted(
+            {item.external_user_id for item in req.orders if item.external_user_id}
+        )
+        emails = sorted(
+            {item.customer_email for item in req.orders if item.customer_email}
+        )
+        by_ext_uid: dict[int, dict] = {}
+        by_email: dict[str, dict] = {}
+        if ext_uids:
+            cur.execute(
+                """
+                SELECT id, external_user_id, email, full_name
+                FROM crm_customers
+                WHERE external_user_id = ANY(%s)
+                """,
+                (ext_uids,),
+            )
+            for row in cur.fetchall():
+                by_ext_uid[int(row["external_user_id"])] = row
+        if emails:
+            cur.execute(
+                """
+                SELECT id, external_user_id, email, full_name
+                FROM crm_customers
+                WHERE LOWER(email) = ANY(%s)
+                """,
+                (emails,),
+            )
+            for row in cur.fetchall():
+                by_email[str(row["email"]).strip().lower()] = row
+
+        # 2. Виконуємо ідемпотентний UPSERT кожного замовлення й авто-VIP угоду
+        for item in req.orders:
+            matched_cust = (
+                by_ext_uid.get(item.external_user_id)
+                if item.external_user_id is not None
+                else None
+            )
+            if matched_cust is None and item.customer_email:
+                matched_cust = by_email.get(item.customer_email)
+
+            customer_id = int(matched_cust["id"]) if matched_cust is not None else None
+            customer_email = item.customer_email or (
+                str(matched_cust["email"]).strip().lower() if matched_cust else ""
+            )
+            customer_name = (
+                item.customer_name
+                or (str(matched_cust["full_name"]) if matched_cust else "")
+                or customer_email
+                or "VIP Клієнт"
+            )
+            if customer_id is not None:
+                linked += 1
+
+            _upsert_crm_order_in_tx(
+                cur,
+                external_order_id=item.external_order_id,
+                customer_id=customer_id,
+                customer_email=customer_email,
+                status=item.status,
+                payment_status=item.payment_status,
+                channel=item.channel,
+                total=item.total,
+                tracking_number=item.tracking_number,
+                items_summary=item.items_summary,
+                ordered_at=item.ordered_at,
+                force_payment_status=True,
+                preserve_existing_ordered_at=item.ordered_at is None,
+            )
+            synced += 1
+
+            if (
+                customer_id is not None
+                and item.total >= _VIP_CONCIERGE_DEAL_THRESHOLD
+                and item.status not in ("cancelled", "expired", "refunded", "delivered")
+            ):
+                created_deal = _ensure_auto_vip_concierge_deal_in_tx(
+                    cur,
+                    external_order_id=item.external_order_id,
+                    customer_id=customer_id,
+                    customer_name=customer_name,
+                    order_total=item.total,
+                )
+                if created_deal is not None:
+                    vip_deals_created += 1
+
+    return {
+        "ok": True,
+        "synced_orders": synced,
+        "linked_customers": linked,
+        "vip_deals_created": vip_deals_created,
+    }
+
+
+def list_crm_orders(
+    *,
+    q: str = "",
+    status: str | None = None,
+    channel: str | None = None,
+    customer_id: int | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict:
+    """Повернути Read-Only список замовлень crm_orders із пошуком і пагінацією."""
+    # 1. Будуємо параметризований WHERE без конкатенації користувацьких значень
+    conditions: list[str] = ["TRUE"]
+    params: list[object] = []
+
+    clean_q = q.strip()
+    if clean_q:
+        digits = clean_q.lstrip("#").strip()
+        pattern = f"%{escape_ilike(clean_q)}%"
+        if digits.isdigit():
+            conditions.append(
+                r"(o.external_order_id = %s "
+                r"OR o.customer_email ILIKE %s ESCAPE '\' "
+                r"OR COALESCE(o.tracking_number, '') ILIKE %s ESCAPE '\' "
+                r"OR COALESCE(c.full_name, '') ILIKE %s ESCAPE '\')"
+            )
+            params.extend([int(digits), pattern, pattern, pattern])
+        else:
+            conditions.append(
+                r"(o.customer_email ILIKE %s ESCAPE '\' "
+                r"OR COALESCE(o.tracking_number, '') ILIKE %s ESCAPE '\' "
+                r"OR COALESCE(c.full_name, '') ILIKE %s ESCAPE '\')"
+            )
+            params.extend([pattern, pattern, pattern])
+
+    if status and status.strip():
+        conditions.append("o.status = %s")
+        params.append(status.strip().lower())
+
+    if channel and channel.strip():
+        conditions.append("o.channel = %s")
+        params.append(channel.strip().lower())
+
+    if customer_id is not None:
+        conditions.append("o.customer_id = %s")
+        params.append(customer_id)
+
+    where_sql = " AND ".join(conditions)
+    safe_limit = max(1, min(int(limit), 200))
+    safe_offset = max(0, int(offset))
+
+    # 2. Рахуємо загальний total і повертаємо сторінку Read-Only замовлень
+    with get_crm_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT COUNT(*) AS total
+            FROM crm_orders o
+            LEFT JOIN crm_customers c ON c.id = o.customer_id
+            WHERE {where_sql}
+            """,
+            params,
+        )
+        total = int(require_row(cur.fetchone(), "list_crm_orders.total")["total"])
+
+        cur.execute(
+            f"""
+            SELECT o.id, o.external_order_id, o.customer_id,
+                   c.full_name AS customer_name,
+                   COALESCE(NULLIF(o.customer_email, ''), c.email, '')
+                       AS customer_email,
+                   c.tier AS customer_tier,
+                   o.status, o.payment_status, o.channel, o.total,
+                   o.tracking_number, o.items_summary,
+                   o.ordered_at, o.updated_at
+            FROM crm_orders o
+            LEFT JOIN crm_customers c ON c.id = o.customer_id
+            WHERE {where_sql}
+            ORDER BY o.ordered_at DESC, o.id DESC
+            LIMIT %s OFFSET %s
+            """,
+            [*params, safe_limit, safe_offset],
+        )
+        orders = [_format_crm_order_row(row) for row in cur.fetchall()]
+
+    return {"orders": orders, "total": total}
+
+
 def get_crm_overview() -> dict:
     """Повернути KPI-дашборд CORPUS CRM для панелі операторів."""
     with get_crm_connection() as conn, conn.cursor() as cur:
@@ -1193,7 +1878,10 @@ def get_crm_overview() -> dict:
                    ) AS overdue_tasks,
                    (
                        SELECT COUNT(*) FROM crm_catalog_products
-                   ) AS catalog_products_count
+                   ) AS catalog_products_count,
+                   (
+                       SELECT COUNT(*) FROM crm_orders
+                   ) AS orders_ro_count
             FROM crm_communications
             """,
             (_ORDER_STATE_SOURCE,),
@@ -1216,6 +1904,7 @@ def get_crm_overview() -> dict:
         "open_tasks": int(comm_kpi["open_tasks"]),
         "overdue_tasks": int(comm_kpi["overdue_tasks"]),
         "catalog_products_count": int(comm_kpi["catalog_products_count"]),
+        "orders_ro_count": int(comm_kpi["orders_ro_count"]),
         "vip_ltv_threshold": money_float(crm_settings.vip_ltv_threshold),
         "vip_orders_threshold": crm_settings.vip_orders_threshold,
         "store_public_url": crm_settings.store_public_url,
@@ -1307,6 +1996,32 @@ def get_customer_360(customer_id: int) -> dict:
         if cust is None:
             raise CrmError("Клієнта CRM не знайдено", 404)
         tag_details = fetch_customer_tags_map(cur, [customer_id]).get(customer_id, [])
+
+        # 1b. Завантажуємо Read-Only історію замовлень клієнта з crm_orders
+        cur.execute(
+            """
+            SELECT o.id, o.external_order_id, o.customer_id,
+                   %s AS customer_name,
+                   COALESCE(NULLIF(o.customer_email, ''), %s) AS customer_email,
+                   %s AS customer_tier,
+                   o.status, o.payment_status, o.channel, o.total,
+                   o.tracking_number, o.items_summary,
+                   o.ordered_at, o.updated_at
+            FROM crm_orders o
+            WHERE o.customer_id = %s
+               OR (o.customer_id IS NULL AND LOWER(o.customer_email) = LOWER(%s))
+            ORDER BY o.ordered_at DESC, o.id DESC
+            LIMIT 50
+            """,
+            (
+                cust["full_name"],
+                cust["email"],
+                cust["tier"],
+                customer_id,
+                cust["email"],
+            ),
+        )
+        orders = [_format_crm_order_row(r) for r in cur.fetchall()]
 
         # 2. Завантажуємо угоди клієнта та 360° Timeline активностей
         cur.execute(
@@ -1470,6 +2185,7 @@ def get_customer_360(customer_id: int) -> dict:
 
     return {
         "customer": _format_customer_row(cust, tag_details=tag_details),
+        "orders": orders,
         "deals": deals,
         "activities": activities,
         "notes": notes,

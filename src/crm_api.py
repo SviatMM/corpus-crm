@@ -29,6 +29,13 @@ from commerce_router import router as commerce_router
 from config import crm_settings
 from crypto import verify_timestamped_signature
 from db import check_crm_db_connection, close_crm_pool, init_crm_db
+from logging_setup import (
+    bind_request_context,
+    configure_crm_logging,
+    get_request_context,
+    log_http_summary,
+    reset_request_context,
+)
 from response_schemas import (
     BackfillSyncResponse,
     BackInStockListResponse,
@@ -49,6 +56,8 @@ from response_schemas import (
     OperatorLoginResponse,
     OperatorMeResponse,
     OperatorTicketReplyResponse,
+    OrdersBackfillSyncResponse,
+    OrdersListResponse,
     OverviewResponse,
     TicketMessageCreatedResponse,
     TicketsListResponse,
@@ -62,6 +71,7 @@ from schemas import (
     InternalTicketCreateRequest,
     InternalTicketReplyRequest,
     OperatorLoginRequest,
+    OrdersBackfillSyncRequest,
     TicketMessageCreateRequest,
     TicketUpdateRequest,
 )
@@ -92,12 +102,7 @@ _DOCS_CSP = (
 )
 _DOCS_PATHS = frozenset({"/docs", "/redoc", "/docs/oauth2-redirect"})
 
-if crm_settings.log_sql:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(message)s",
-        datefmt="%H:%M:%S",
-    )
+configure_crm_logging(log_format=crm_settings.log_format)
 
 
 def _resolve_request_id(raw_value: str | None) -> str:
@@ -145,25 +150,39 @@ app = FastAPI(
 @app.middleware("http")
 async def crm_security_headers(request: Request, call_next):
     """Прокинути X-Request-ID, додати заголовки безпеки й залогувати запит CRM."""
-    # 1. Визначаємо безпечний X-Request-ID для кореляції запиту та логів
+    # 1. Визначаємо безпечний X-Request-ID і прив'язуємо ContextVar SQL-метрик
     request_id = _resolve_request_id(request.headers.get("x-request-id"))
     request.state.request_id = request_id
+    ctx_token = bind_request_context(
+        request_id,
+        suppress_sql_info=(request.url.path == "/api/v1/health"),
+    )
 
     started = time.perf_counter()
-    response = await call_next(request)
-    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    try:
+        response = await call_next(request)
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
 
-    # 2. Логуємо API-запити разом із X-Request-ID і часом обробки
-    path = request.url.path
-    if crm_settings.log_sql and path.startswith("/api/") and path != "/api/v1/health":
-        http_logger.info(
-            "[CRM-HTTP] [%s] %s %s -> %s (%.1fms)",
-            request_id,
-            request.method,
-            path,
-            response.status_code,
-            elapsed_ms,
+        # 2. Логуємо API-запити з X-Request-ID і SQL-статистикою (без /health 200)
+        path = request.url.path
+        req_ctx = get_request_context()
+        sql_count, sql_total_ms = (
+            req_ctx.snapshot() if req_ctx is not None else (0, 0.0)
         )
+        is_ok_health = path == "/api/v1/health" and response.status_code == 200
+        if crm_settings.log_http and path.startswith("/api/") and not is_ok_health:
+            log_http_summary(
+                http_logger,
+                request_id=request_id,
+                method=request.method,
+                path=path,
+                status_code=response.status_code,
+                elapsed_ms=elapsed_ms,
+                sql_count=sql_count,
+                sql_total_ms=sql_total_ms,
+            )
+    finally:
+        reset_request_context(ctx_token)
 
     # 3. Додаємо X-Request-ID та обов'язкові HTTP-заголовки безпеки
     response.headers["X-Request-ID"] = request_id
@@ -353,6 +372,19 @@ def backfill_sync_route(
 
 
 @app.post(
+    "/api/v1/sync/orders",
+    response_model=OrdersBackfillSyncResponse,
+    tags=["service-to-service"],
+)
+def orders_backfill_sync_route(
+    body: OrdersBackfillSyncRequest,
+    _auth: ServiceAuth,
+) -> dict[str, Any]:
+    """Пакетно синхронізувати історичні замовлення store_db у crm_orders."""
+    return service.sync_backfill_orders(body)
+
+
+@app.post(
     "/api/v1/internal/back-in-stock",
     status_code=201,
     response_model=InternalBackInStockSubscribeResponse,
@@ -452,6 +484,27 @@ def internal_notifications_route(
 def crm_overview_route(_operator: CurrentOperator) -> dict[str, Any]:
     """Повернути KPI-дашборд CORPUS CRM для авторизованого оператора."""
     return service.get_crm_overview()
+
+
+@app.get("/api/v1/crm/orders", response_model=OrdersListResponse, tags=["crm"])
+def crm_orders_route(
+    _operator: CurrentOperator,
+    q: Annotated[str, Query(max_length=120)] = "",
+    status: Annotated[str | None, Query(max_length=40)] = None,
+    channel: Annotated[str | None, Query(max_length=32)] = None,
+    customer_id: Annotated[int | None, Query(gt=0)] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> dict[str, Any]:
+    """Повернути Read-Only проєкцію замовлень crm_orders із фільтрами й пошуком."""
+    return service.list_crm_orders(
+        q=q,
+        status=status,
+        channel=channel,
+        customer_id=customer_id,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @app.get("/api/v1/crm/customers", response_model=CustomersListResponse, tags=["crm"])

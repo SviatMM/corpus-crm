@@ -10,7 +10,13 @@ from pathlib import Path
 from typing import Any
 
 import service
+from config import crm_settings
 from db import close_crm_pool, get_crm_connection
+from logging_setup import (
+    bind_request_context,
+    configure_crm_logging,
+    reset_request_context,
+)
 
 logger = logging.getLogger("corpus_crm.outbox_worker")
 
@@ -129,11 +135,14 @@ def relay_pending_outbox_events(
     last_error: str | None = None
 
     for item in claimed_rows:
+        req_token = bind_request_context(f"outbox-{item['id'][:12]}")
         try:
             ok, err_msg = sender(item["target_url"], item["payload"])
         except Exception as exc:  # noqa: BLE001
             ok = False
             err_msg = str(exc).strip() or type(exc).__name__
+        finally:
+            reset_request_context(req_token)
 
         if ok:
             delivered_ids.append(item["id"])
@@ -211,11 +220,7 @@ def relay_once(
 def main() -> None:
     """Запустити безперервний цикл воркера crm_outbox_events із graceful shutdown."""
     # 1. Налаштовуємо логування та обробники SIGTERM/SIGINT для чистої зупинки
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(message)s",
-        datefmt="%H:%M:%S",
-    )
+    configure_crm_logging(log_format=crm_settings.log_format)
     signal.signal(signal.SIGTERM, _handle_stop_signal)
     signal.signal(signal.SIGINT, _handle_stop_signal)
 

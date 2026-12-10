@@ -104,6 +104,38 @@ export function priorityPill(priority) {
   return el("span", { className: cls, text: priority || "normal" });
 }
 
+export function orderStatusPill(status) {
+  const map = {
+    delivered: "pill pill--ok",
+    paid: "pill pill--ok",
+    shipped: "pill pill--info",
+    packing: "pill pill--warn",
+    pending: "pill pill--warn",
+    cancelled: "pill pill--danger",
+    refunded: "pill pill--danger",
+    expired: "pill",
+  };
+  return el("span", {
+    className: map[status] || "pill",
+    text: status || "pending",
+  });
+}
+
+export function paymentStatusPill(paymentStatus) {
+  const map = {
+    paid: "pill pill--ok",
+    pending: "pill pill--warn",
+    failed: "pill pill--danger",
+    refunded: "pill pill--danger",
+    cancelled: "pill",
+    expired: "pill",
+  };
+  return el("span", {
+    className: map[paymentStatus] || "pill",
+    text: paymentStatus || "pending",
+  });
+}
+
 let toastTimer = null;
 export function showToast(message) {
   const box = document.getElementById("toast");

@@ -68,6 +68,23 @@ export const crmApi = {
   getOverview() {
     return apiRequest("/api/v1/crm/overview");
   },
+  listOrders({
+    q = "",
+    status = "",
+    channel = "",
+    customerId = null,
+    limit = 50,
+    offset = 0,
+  } = {}) {
+    const qs = new URLSearchParams();
+    if (q.trim()) qs.set("q", q.trim());
+    if (status) qs.set("status", status);
+    if (channel) qs.set("channel", channel);
+    if (customerId) qs.set("customer_id", String(customerId));
+    qs.set("limit", String(limit));
+    qs.set("offset", String(offset));
+    return apiRequest(`/api/v1/crm/orders?${qs.toString()}`);
+  },
   listCustomers({ q = "", tier = "", segment = "" } = {}) {
     const qs = new URLSearchParams();
     if (q.trim()) qs.set("q", q.trim());

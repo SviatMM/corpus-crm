@@ -29,7 +29,9 @@ alembic-stamp: ## Зафіксувати поточну схему crm_db на �
 lint: ## Перевірити стиль і форматування Python (ruff) та синтаксис JS (node --check)
 	uv run ruff check
 	uv run ruff format --check
-	node --check src/static/js/*.js src/static/js/views/*.js
+	@for f in src/static/js/*.js src/static/js/views/*.js; do \
+		node --check "$$f" || exit 1; \
+	done
 
 format: ## Автоматично виправити імпорти та відформатувати код через ruff
 	uv run ruff check --fix

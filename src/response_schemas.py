@@ -84,6 +84,7 @@ class EventIngestResponse(BaseModel):
     communications_created: int | None = None
     vip_promoted: bool | None = None
     vip_webhook_delivered: bool | None = None
+    vip_deal_created: bool | None = None
 
 
 class BackfillSyncResponse(BaseModel):
@@ -93,6 +94,15 @@ class BackfillSyncResponse(BaseModel):
     synced_customers: int
     vip_promoted_count: int
     vip_webhooks_delivered: int
+
+
+class OrdersBackfillSyncResponse(BaseModel):
+    """Підсумок пакетного backfill замовлень у Read-Only проєкцію crm_orders."""
+
+    ok: bool
+    synced_orders: int
+    linked_customers: int
+    vip_deals_created: int
 
 
 class BackInStockItemOut(BaseModel):
@@ -234,6 +244,7 @@ class OverviewResponse(BaseModel):
     open_tasks: int
     overdue_tasks: int
     catalog_products_count: int
+    orders_ro_count: int
     vip_ltv_threshold: float
     vip_orders_threshold: int
     store_public_url: str
@@ -358,10 +369,37 @@ class Customer360CommunicationOut(BaseModel):
     created_at: str
 
 
+class CrmOrderOut(BaseModel):
+    """Read-Only запис замовлення з CQRS-проєкції crm_orders."""
+
+    id: int
+    external_order_id: int
+    customer_id: int | None = None
+    customer_name: str | None = None
+    customer_email: str
+    customer_tier: str | None = None
+    status: str
+    payment_status: str
+    channel: str
+    total: float
+    tracking_number: str | None = None
+    items_summary: list[dict[str, Any]]
+    ordered_at: str
+    updated_at: str
+
+
+class OrdersListResponse(BaseModel):
+    """Перелік Read-Only замовлень із фільтрацією та пагінацією."""
+
+    orders: list[CrmOrderOut]
+    total: int
+
+
 class Customer360Response(BaseModel):
-    """Повна 360°-картка клієнта з угодами, активностями, нотатками й тікетами."""
+    """Повна 360°-картка клієнта з замовленнями, угодами, активностями й тікетами."""
 
     customer: CustomerOut
+    orders: list[CrmOrderOut]
     deals: list[Customer360DealOut]
     activities: list[Customer360ActivityOut]
     notes: list[CustomerNoteOut]

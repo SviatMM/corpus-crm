@@ -35,6 +35,9 @@ class CrmSettings:
     default_operator_email: str
     default_operator_password: str
     log_sql: bool
+    log_http: bool = True
+    log_format: str = "pretty"
+    slow_sql_ms: float = 50.0
 
 
 def load_crm_settings() -> CrmSettings:
@@ -92,6 +95,9 @@ def load_crm_settings() -> CrmSettings:
         ),
         default_operator_password=default_operator_password,
         log_sql=_parse_bool(os.getenv("LOG_SQL", "1"), default=True),
+        log_http=_parse_bool(os.getenv("LOG_HTTP", "1"), default=True),
+        log_format=(os.getenv("LOG_FORMAT", "pretty").strip().lower() or "pretty"),
+        slow_sql_ms=max(1.0, float(os.getenv("CRM_SLOW_SQL_MS", "50.0"))),
     )
 
 

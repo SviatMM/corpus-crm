@@ -2,11 +2,13 @@
 
 import { crmApi, setUnauthorizedHandler } from "./api.js";
 import { el, initials, showToast, tierPill } from "./dom.js";
+import { hydrateStaticIcons } from "./icons.js";
 import { applyTheme, crmState, STORAGE_TOKEN_KEY, VIEW_META } from "./state.js";
 import { renderBackInStockView } from "./views/back_in_stock.js";
 import { renderCommunicationsView } from "./views/communications.js";
 import { openCustomer360Drawer, renderCustomersView } from "./views/customers.js";
 import { renderDashboardView } from "./views/dashboard.js";
+import { renderOrdersView } from "./views/orders.js";
 import {
   renderCatalogView,
   renderCompaniesView,
@@ -18,6 +20,7 @@ import { renderTicketsView } from "./views/tickets.js";
 
 const VIEW_RENDERERS = {
   dashboard: renderDashboardView,
+  orders: renderOrdersView,
   customers: renderCustomersView,
   tickets: renderTicketsView,
   back_in_stock: renderBackInStockView,
@@ -41,7 +44,7 @@ const ctx = {
     return loadCurrentView();
   },
   openCustomer360(customerId) {
-    crmState.drawerTab = "profile";
+    crmState.drawerTab = "orders";
     return openCustomer360Drawer(customerId, ctx);
   },
   closeCustomer360() {
@@ -103,6 +106,7 @@ function updateSidebarBadges(ov) {
     node.textContent = String(n);
     node.classList.toggle("hidden", n <= 0);
   };
+  setBadge("nav-count-orders", ov.orders_ro_count);
   setBadge("nav-count-customers", ov.total_customers);
   setBadge("nav-count-tickets", ov.open_tickets);
   setBadge("nav-count-bis", ov.active_back_in_stock);
@@ -235,6 +239,7 @@ function renderCmdResults(rawQuery) {
 
 /* --- Bootstrap --- */
 async function bootstrap() {
+  hydrateStaticIcons(document);
   applyTheme(crmState.theme);
   setUnauthorizedHandler(() => renderShell());
   crmApi

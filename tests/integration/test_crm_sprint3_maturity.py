@@ -72,11 +72,11 @@ def test_x_request_id_echo_autogeneration_sanitization_and_http_log(
         assert returned != bad_rid
         assert re.fullmatch(r"[0-9a-f]{16}", returned) is not None
 
-    # 4. У лог-рядку [CRM-HTTP] фіксується точний X-Request-ID запиту
+    # 4. У лог-рядку [CRM HTTP] фіксується точний X-Request-ID і SQL-метрики запиту
     monkeypatch.setattr(
         crm_api,
         "crm_settings",
-        replace(crm_settings, log_sql=True),
+        replace(crm_settings, log_sql=True, log_http=True),
     )
     trace_id = "crm_http_log-42"
     with caplog.at_level(logging.INFO, logger="corpus_crm.http"):
@@ -88,7 +88,7 @@ def test_x_request_id_echo_autogeneration_sanitization_and_http_log(
     assert st_me == 401
     assert _get_header_values(headers_me, "x-request-id") == [trace_id]
     assert any(
-        "[CRM-HTTP]" in rec.message and trace_id in rec.message
+        "[CRM HTTP]" in rec.message and f"[req={trace_id}]" in rec.message
         for rec in caplog.records
     )
 
@@ -218,7 +218,7 @@ def test_alembic_baseline_stamped_in_crm_db_and_downgrade_blocked() -> None:
     if not crm_db_ready():
         pytest.skip("База crm_db (:5435) недоступна")
 
-    # 1. Перевіряємо конфігурацію Alembic і єдину head-ревізію 0001_baseline
+    # 1. Перевіряємо конфігурацію Alembic і єдину head-ревізію 0002_crm_orders
     alembic_ini = REPO_ROOT / "alembic.ini"
     assert alembic_ini.is_file()
     env_py = (REPO_ROOT / "alembic" / "env.py").read_text(encoding="utf-8")
@@ -228,7 +228,7 @@ def test_alembic_baseline_stamped_in_crm_db_and_downgrade_blocked() -> None:
     cfg = AlembicConfig(str(alembic_ini))
     cfg.set_main_option("script_location", str(REPO_ROOT / "alembic"))
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0001_baseline"]
+    assert script.get_heads() == ["0002_crm_orders"]
 
     # 2. Перевіряємо блокування руйнівного downgrade у baseline-ревізії
     rev_path = REPO_ROOT / "alembic" / "versions" / "0001_baseline_schema.py"
@@ -242,11 +242,11 @@ def test_alembic_baseline_stamped_in_crm_db_and_downgrade_blocked() -> None:
     with pytest.raises(NotImplementedError):
         rev_mod.downgrade()
 
-    # 3. Перевіряємо запис 0001_baseline у живій таблиці alembic_version crm_db
+    # 3. Перевіряємо запис 0002_crm_orders у живій таблиці alembic_version crm_db
     with get_crm_connection() as conn, conn.cursor() as cur:
         cur.execute("SELECT version_num FROM alembic_version")
         versions = [row["version_num"] for row in cur.fetchall()]
-    assert versions == ["0001_baseline"]
+    assert versions == ["0002_crm_orders"]
 
 
 def test_live_ro_catalog_webp_frontend_hygiene_and_version_immobility() -> None:

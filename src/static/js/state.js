@@ -1,12 +1,24 @@
 /* Централізований стан автономного інтерфейсу CORPUS CRM */
 
+import { createIcon } from "./icons.js";
+
 export const STORAGE_TOKEN_KEY = "cc_operator_token";
-export const STORAGE_THEME_KEY = "cc_theme";
+export const STORAGE_THEME_KEY = "corpus_crm_theme";
+
+function readInitialTheme() {
+  const saved =
+    localStorage.getItem(STORAGE_THEME_KEY) || localStorage.getItem("cc_theme");
+  return saved === "light" ? "light" : "dark";
+}
 
 export const VIEW_META = {
   dashboard: {
-    title: "Дашборд",
-    subtitle: "Операційний центр · Живі KPI та пріоритетні черги",
+    title: "Огляд",
+    subtitle: "Операційний центр · Живі KPI, замовлення та пріоритетні черги",
+  },
+  orders: {
+    title: "Замовлення",
+    subtitle: "Read-Only CQRS-проєкція замовлень із вітрини та POS CORPUS TERRAE",
   },
   customers: {
     title: "Клієнти 360°",
@@ -25,11 +37,11 @@ export const VIEW_META = {
     subtitle: "Журнал автоматичних і ручних листів / in-app сповіщень",
   },
   deals: {
-    title: "Воронки й Угоди",
-    subtitle: "Канбан продажів · 3 кастомні воронки CORPUS CRM",
+    title: "Воронка угод",
+    subtitle: "Канбан продажів · VIP Concierge, B2B Wholesale та Pre-Order",
   },
   companies: {
-    title: "B2B Компанії",
+    title: "Компанії B2B",
     subtitle: "Шоуруми, концепт-стори, стилісти та оптові партнери",
   },
   tasks: {
@@ -37,7 +49,7 @@ export const VIEW_META = {
     subtitle: "Нагадування, дедлайни та ескалація керівнику",
   },
   catalog: {
-    title: "Каталог PIM (Read-Only)",
+    title: "Каталог (Read-Only)",
     subtitle: "Локальна проєкція товарів і SKU з corpus-store",
   },
   settings: {
@@ -48,13 +60,19 @@ export const VIEW_META = {
 
 export const crmState = {
   token: localStorage.getItem(STORAGE_TOKEN_KEY) || "",
-  theme: localStorage.getItem(STORAGE_THEME_KEY) || "light",
+  theme: readInitialTheme(),
   operator: null,
   overview: null,
   activeView: "dashboard",
   loadSeq: 0,
 
   // Фільтри операційних екранів
+  orderQuery: "",
+  orderStatus: "",
+  orderChannel: "",
+  orderOffset: 0,
+  orderLimit: 50,
+
   customerQuery: "",
   customerTier: "",
   customerSegment: "",
@@ -74,7 +92,7 @@ export const crmState = {
 
   // 360° Drawer
   activeCustomerId: null,
-  drawerTab: "profile",
+  drawerTab: "orders",
 
   // Комерція й довідники
   activePipelineCode: "vip_styling",
@@ -86,14 +104,19 @@ export const crmState = {
 };
 
 export function applyTheme(theme) {
-  const next = theme === "dark" ? "dark" : "light";
+  const next = theme === "light" ? "light" : "dark";
   crmState.theme = next;
   localStorage.setItem(STORAGE_THEME_KEY, next);
   document.documentElement.setAttribute("data-theme", next);
 
   const label = next === "dark" ? "Світла" : "Темна";
-  const topBtn = document.getElementById("btn-theme-toggle");
-  const loginBtn = document.getElementById("login-theme-toggle");
-  if (topBtn) topBtn.textContent = label;
-  if (loginBtn) loginBtn.textContent = label;
+  const iconName = next === "dark" ? "sun" : "moon";
+  for (const btnId of ["btn-theme-toggle", "login-theme-toggle"]) {
+    const btn = document.getElementById(btnId);
+    if (!btn) continue;
+    btn.replaceChildren(
+      createIcon(iconName, { size: 14 }),
+      document.createTextNode(label),
+    );
+  }
 }
