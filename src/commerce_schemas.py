@@ -1,13 +1,23 @@
 """Pydantic v2 DTO-схеми v0.3.0: воронки, угоди, B2B, задачі, каталог PIM, теги."""
 
 import re
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 
 from schemas import CustomerTier, StrictBaseModel
+
+
+def _ensure_utc(value: datetime | None) -> datetime | None:
+    """Нормалізувати naive/aware datetime до timezone-aware UTC."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
 
 PipelineType = Literal["b2c_vip", "b2b_wholesale", "preorder", "retention", "custom"]
 StageType = Literal["open", "won", "lost"]
@@ -149,7 +159,12 @@ class DealCreateRequest(StrictBaseModel):
     external_order_id: int | None = Field(default=None, gt=0)
     title: str = Field(min_length=2, max_length=200)
     currency: DealCurrency = "UAH"
-    amount: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0.00"))
+    amount: Decimal = Field(
+        default=Decimal("0.00"),
+        ge=Decimal("0.00"),
+        le=Decimal("9999999999.99"),
+        allow_inf_nan=False,
+    )
     priority: DealPriority = "normal"
     expected_close_date: date | None = None
 
@@ -175,7 +190,12 @@ class DealUpdateRequest(StrictBaseModel):
     owner_operator_id: int | None = Field(default=None, gt=0)
     external_order_id: int | None = Field(default=None, gt=0)
     currency: DealCurrency | None = None
-    amount: Decimal | None = Field(default=None, ge=Decimal("0.00"))
+    amount: Decimal | None = Field(
+        default=None,
+        ge=Decimal("0.00"),
+        le=Decimal("9999999999.99"),
+        allow_inf_nan=False,
+    )
     priority: DealPriority | None = None
     expected_close_date: date | None = None
     lost_reason: str | None = Field(default=None, max_length=300)
@@ -202,9 +222,17 @@ class DealItemCreateRequest(StrictBaseModel):
     sku_snapshot: str | None = Field(default=None, min_length=1, max_length=64)
     product_name: str | None = Field(default=None, min_length=1, max_length=200)
     quantity: int = Field(default=1, ge=1, le=500)
-    unit_price: Decimal | None = Field(default=None, gt=Decimal("0.00"))
+    unit_price: Decimal | None = Field(
+        default=None,
+        gt=Decimal("0.00"),
+        le=Decimal("99999999.99"),
+        allow_inf_nan=False,
+    )
     discount_percent: Decimal = Field(
-        default=Decimal("0.00"), ge=Decimal("0.00"), le=Decimal("100.00")
+        default=Decimal("0.00"),
+        ge=Decimal("0.00"),
+        le=Decimal("100.00"),
+        allow_inf_nan=False,
     )
 
     @model_validator(mode="after")
@@ -353,6 +381,12 @@ class TaskCreateRequest(StrictBaseModel):
         """Перевірити непорожність заголовка задачі."""
         return _strip_required(value, min_len=2)
 
+    @field_validator("due_at", "reminder_at")
+    @classmethod
+    def normalize_datetimes(cls, value: datetime | None) -> datetime | None:
+        """Нормалізувати naive/aware дедлайн і нагадування до UTC."""
+        return _ensure_utc(value)
+
     @model_validator(mode="after")
     def check_reminder_le_due(self) -> "TaskCreateRequest":
         """Гарантувати reminder_at <= due_at згідно з chk_crm_tasks_reminder_le_due."""
@@ -373,6 +407,23 @@ class TaskUpdateRequest(StrictBaseModel):
     due_at: datetime | None = None
     reminder_at: datetime | None = None
 
+    @field_validator("due_at", "reminder_at")
+    @classmethod
+    def normalize_datetimes(cls, value: datetime | None) -> datetime | None:
+        """Нормалізувати naive/aware дедлайн і нагадування до UTC."""
+        return _ensure_utc(value)
+
+    @model_validator(mode="after")
+    def check_reminder_le_due(self) -> "TaskUpdateRequest":
+        """Перевірити reminder_at <= due_at, якщо обидва поля передано в запиті."""
+        if (
+            self.due_at is not None
+            and self.reminder_at is not None
+            and self.reminder_at > self.due_at
+        ):
+            raise ValueError("Час нагадування reminder_at не може бути пізніше due_at")
+        return self
+
 
 class ActivityCreateRequest(StrictBaseModel):
     """Запис події 360° Timeline клієнта (дзвінок, примірка, зустріч, лист)."""
@@ -392,6 +443,12 @@ class ActivityCreateRequest(StrictBaseModel):
         """Перевірити непорожність теми активності."""
         return _strip_required(value, min_len=2)
 
+    @field_validator("occurred_at")
+    @classmethod
+    def normalize_occurred_at(cls, value: datetime | None) -> datetime | None:
+        """Нормалізувати часову мітку події до UTC."""
+        return _ensure_utc(value)
+
 
 # --- 5. READ-ONLY ПРОЄКЦІЯ КАТАЛОГУ PIM ---
 
@@ -403,7 +460,11 @@ class CatalogVariantSyncItem(StrictBaseModel):
     sku: str = Field(min_length=1, max_length=64)
     size: str = Field(min_length=1, max_length=40)
     color: str = Field(min_length=1, max_length=80)
-    unit_price: Decimal = Field(gt=Decimal("0.00"))
+    unit_price: Decimal = Field(
+        gt=Decimal("0.00"),
+        le=Decimal("99999999.99"),
+        allow_inf_nan=False,
+    )
     total_available_qty: int = Field(default=0, ge=0)
     is_active: bool = True
 

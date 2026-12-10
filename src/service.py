@@ -7,7 +7,9 @@ import urllib.error
 import urllib.request
 import uuid
 from datetime import UTC, datetime, timedelta
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+
+import psycopg
 
 from config import crm_settings
 from crypto import (
@@ -29,6 +31,9 @@ from schemas import (
 
 logger = logging.getLogger("corpus_crm.service")
 _TWO_DP = Decimal("0.01")
+_WRITE_ROLES = frozenset({"admin", "sales_lead", "manager", "support"})
+_ORDER_STATE_NAMESPACE = uuid.UUID("7c8b2e5a-4f10-4b88-9b71-2a3d4e5f6a7b")
+_ORDER_STATE_SOURCE = "corpus_crm_order_state"
 
 
 class CrmError(Exception):
@@ -38,6 +43,66 @@ class CrmError(Exception):
         super().__init__(message)
         self.message = message
         self.status_code = status_code
+
+
+def _ensure_utc(value: datetime | None) -> datetime | None:
+    """Нормалізувати naive/aware datetime до timezone-aware UTC."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _build_operator_permissions(row: dict) -> dict[str, bool]:
+    """Зібрати повну матрицю прав оператора з 3NF crm_roles і коду ролі."""
+    is_admin = bool(row["is_admin"]) or row["role"] == "admin"
+    can_manage_deals = is_admin or bool(row["can_manage_deals"])
+    can_write_ops = is_admin or can_manage_deals or row["role"] in _WRITE_ROLES
+    return {
+        "can_manage_pipelines": is_admin or bool(row["can_manage_pipelines"]),
+        "can_manage_deals": can_manage_deals,
+        "can_escalate_tasks": is_admin or bool(row["can_escalate_tasks"]),
+        "can_export_pii": is_admin or bool(row["can_export_pii"]),
+        "can_manage_tickets": can_write_ops,
+        "can_manage_tasks": can_write_ops,
+        "is_admin": is_admin,
+    }
+
+
+def assert_operator_permission(operator: dict, *permission_keys: str) -> None:
+    """Перевірити, що оператор має хоча б одне з потрібних 3NF-прав (або admin)."""
+    perms = operator.get("permissions") or {}
+    if perms.get("is_admin") or operator.get("role") == "admin":
+        return
+    if any(perms.get(key) for key in permission_keys):
+        return
+    required = " або ".join(permission_keys)
+    raise CrmError(
+        f"Недостатньо прав ролі «{operator.get('role', 'unknown')}» "
+        f"(потрібне право {required})",
+        403,
+    )
+
+
+def _claim_order_state_in_tx(cur, order_id: object, state_key: str) -> bool:
+    """Атомарно зафіксувати стан замовлення у processed_events без дублювання."""
+    if order_id is None:
+        return True
+    norm_id = str(order_id).strip()
+    if not norm_id:
+        return True
+    marker_id = str(uuid.uuid5(_ORDER_STATE_NAMESPACE, f"order:{norm_id}:{state_key}"))
+    cur.execute(
+        """
+        INSERT INTO processed_events (event_id, event_type, source_service)
+        VALUES (%s::uuid, %s, %s)
+        ON CONFLICT (event_id) DO NOTHING
+        RETURNING event_id
+        """,
+        (marker_id, f"order.state.{state_key}", _ORDER_STATE_SOURCE),
+    )
+    return cur.fetchone() is not None
 
 
 def compute_customer_metrics(
@@ -178,6 +243,110 @@ def _format_customer_row(
     }
 
 
+def _link_or_update_customer_in_tx(
+    cur,
+    *,
+    external_user_id: int,
+    clean_email: str,
+    clean_name: str,
+    phone: str | None,
+    clean_tier: str,
+) -> dict | None:
+    """Знайти існуючого клієнта або холодного ліда FOR UPDATE та оновити/прив'язати."""
+    # 1. Шукаємо клієнта за external_user_id під блокуванням FOR UPDATE
+    cur.execute(
+        """
+        SELECT id, external_user_id, email, full_name, phone, tier, segment,
+               orders_count, paid_orders_count, lifetime_value, avg_order_value,
+               tags, last_order_at, vip_promoted_at, updated_at
+        FROM crm_customers
+        WHERE external_user_id = %s
+        FOR UPDATE
+        """,
+        (external_user_id,),
+    )
+    existing = cur.fetchone()
+    if existing is not None:
+        target_email = existing["email"]
+        if existing["email"].strip().lower() != clean_email:
+            cur.execute(
+                """
+                SELECT id
+                FROM crm_customers
+                WHERE LOWER(email) = LOWER(%s) AND id <> %s
+                """,
+                (clean_email, existing["id"]),
+            )
+            if cur.fetchone() is None:
+                target_email = clean_email
+            else:
+                logger.warning(
+                    "Пропущено зміну email для customer_id=%s через колізію",
+                    existing["id"],
+                )
+        cur.execute(
+            """
+            UPDATE crm_customers
+            SET email = %s,
+                full_name = COALESCE(NULLIF(btrim(%s), ''), full_name),
+                phone = COALESCE(%s, phone),
+                updated_at = now()
+            WHERE id = %s
+            RETURNING id, external_user_id, email, full_name, phone, tier, segment,
+                      orders_count, paid_orders_count, lifetime_value, avg_order_value,
+                      tags, last_order_at, vip_promoted_at, updated_at
+            """,
+            (target_email, clean_name, phone, existing["id"]),
+        )
+        return cur.fetchone()
+
+    # 2. Шукаємо існуючий запис за LOWER(email) для атомарного мерджу холодного ліда
+    cur.execute(
+        """
+        SELECT id, external_user_id, email, full_name, phone, tier, segment,
+               orders_count, paid_orders_count, lifetime_value, avg_order_value,
+               tags, last_order_at, vip_promoted_at, updated_at
+        FROM crm_customers
+        WHERE LOWER(email) = LOWER(%s)
+        FOR UPDATE
+        """,
+        (clean_email,),
+    )
+    by_email = cur.fetchone()
+    if by_email is not None:
+        if by_email["external_user_id"] is not None:
+            raise CrmError(
+                "Email вже прив'язаний до іншого клієнта CORPUS CRM",
+                409,
+            )
+        cur.execute(
+            """
+            UPDATE crm_customers
+            SET external_user_id = %s,
+                email = %s,
+                full_name = COALESCE(NULLIF(btrim(%s), ''), full_name),
+                phone = COALESCE(%s, phone),
+                tier = CASE WHEN tier = 'vip' THEN 'vip' ELSE %s END,
+                updated_at = now()
+            WHERE id = %s
+            RETURNING id, external_user_id, email, full_name, phone, tier, segment,
+                      orders_count, paid_orders_count, lifetime_value, avg_order_value,
+                      tags, last_order_at, vip_promoted_at, updated_at
+            """,
+            (
+                external_user_id,
+                clean_email,
+                clean_name,
+                phone,
+                clean_tier,
+                by_email["id"],
+            ),
+        )
+        return cur.fetchone()
+
+    return None
+
+
 def _upsert_customer_in_tx(
     cur,
     *,
@@ -187,44 +356,55 @@ def _upsert_customer_in_tx(
     phone: str | None = None,
     tier: str = "standard",
 ) -> dict:
-    """Знайти або створити клієнта в crm_customers із блокуванням FOR UPDATE."""
-    # 1. Створюємо запис клієнта, якщо його ще не було в crm_db
-    cur.execute(
-        """
-        INSERT INTO crm_customers (
-            external_user_id, email, full_name, phone, tier
-        )
-        VALUES (%s, %s, %s, %s, %s)
-        ON CONFLICT (external_user_id) DO UPDATE
-        SET email = EXCLUDED.email,
-            full_name = EXCLUDED.full_name,
-            phone = COALESCE(EXCLUDED.phone, crm_customers.phone),
-            updated_at = now()
-        RETURNING id
-        """,
-        (
-            external_user_id,
-            email.strip().lower(),
-            full_name.strip() or email.strip(),
-            phone,
-            "vip" if tier == "vip" else "standard",
-        ),
-    )
-    customer_id = cur.fetchone()["id"]
+    """Знайти, прив'язати холодного ліда або створити клієнта без UniqueViolation."""
+    clean_email = email.strip().lower()
+    clean_name = full_name.strip() or clean_email
+    clean_tier = "vip" if tier == "vip" else "standard"
 
-    # 2. Блокуємо рядок клієнта FOR UPDATE для безпечного оновлення LTV/VIP
-    cur.execute(
-        """
-        SELECT id, external_user_id, email, full_name, phone, tier, segment,
-               orders_count, paid_orders_count, lifetime_value, avg_order_value,
-               tags, last_order_at, vip_promoted_at, updated_at
-        FROM crm_customers
-        WHERE id = %s
-        FOR UPDATE
-        """,
-        (customer_id,),
+    # 1. Пробуємо оновити існуючого клієнта або атомарно прив'язати холодного ліда
+    matched = _link_or_update_customer_in_tx(
+        cur,
+        external_user_id=external_user_id,
+        clean_email=clean_email,
+        clean_name=clean_name,
+        phone=phone,
+        clean_tier=clean_tier,
     )
-    return cur.fetchone()
+    if matched is not None:
+        return matched
+
+    # 2. Вставляємо нового клієнта в savepoint із безпечним ретраєм при гонці запису
+    try:
+        with cur.connection.transaction():
+            cur.execute(
+                """
+                INSERT INTO crm_customers (
+                    external_user_id, email, full_name, phone, tier
+                )
+                VALUES (%s, %s, %s, %s, %s)
+                RETURNING id, external_user_id, email, full_name, phone, tier, segment,
+                          orders_count, paid_orders_count, lifetime_value,
+                          avg_order_value, tags, last_order_at, vip_promoted_at,
+                          updated_at
+                """,
+                (external_user_id, clean_email, clean_name, phone, clean_tier),
+            )
+            return cur.fetchone()
+    except psycopg.errors.UniqueViolation as exc:
+        matched = _link_or_update_customer_in_tx(
+            cur,
+            external_user_id=external_user_id,
+            clean_email=clean_email,
+            clean_name=clean_name,
+            phone=phone,
+            clean_tier=clean_tier,
+        )
+        if matched is not None:
+            return matched
+        raise CrmError(
+            "Конфлікт унікальності клієнта під час синхронізації",
+            409,
+        ) from exc
 
 
 def _log_communication_in_tx(
@@ -316,13 +496,7 @@ def login_operator(email: str, password: str) -> dict:
             "role": op["role"],
             "team_id": op["team_id"],
             "manager_operator_id": op["manager_operator_id"],
-            "permissions": {
-                "can_manage_pipelines": bool(op["can_manage_pipelines"]),
-                "can_manage_deals": bool(op["can_manage_deals"]),
-                "can_escalate_tasks": bool(op["can_escalate_tasks"]),
-                "can_export_pii": bool(op["can_export_pii"]),
-                "is_admin": bool(op["is_admin"]),
-            },
+            "permissions": _build_operator_permissions(op),
         },
     }
 
@@ -363,13 +537,7 @@ def authenticate_operator_token(raw_token: str) -> dict:
             "role": row["role"],
             "team_id": row["team_id"],
             "manager_operator_id": row["manager_operator_id"],
-            "permissions": {
-                "can_manage_pipelines": bool(row["can_manage_pipelines"]),
-                "can_manage_deals": bool(row["can_manage_deals"]),
-                "can_escalate_tasks": bool(row["can_escalate_tasks"]),
-                "can_export_pii": bool(row["can_export_pii"]),
-                "is_admin": bool(row["is_admin"]),
-            },
+            "permissions": _build_operator_permissions(row),
         }
 
 
@@ -501,12 +669,25 @@ def ingest_outbox_event(event: dict) -> dict:
             ltv = Decimal(str(cust["lifetime_value"]))
             last_order_at = cust["last_order_at"]
             order_id = order_meta.get("order_id") or payload.get("order_id")
-            order_total = Decimal(
-                str(order_meta.get("total") or payload.get("total") or "0.00")
-            ).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+            raw_total = order_meta.get("total")
+            if raw_total is None:
+                raw_total = payload.get("total")
+            if raw_total is None:
+                raw_total = "0.00"
+            try:
+                parsed_total = Decimal(str(raw_total))
+            except (InvalidOperation, ValueError) as exc:
+                raise CrmError("Некоректна сума замовлення у події", 400) from exc
+            if not parsed_total.is_finite() or parsed_total < Decimal("0.00"):
+                raise CrmError(
+                    "Сума замовлення у події має бути скінченним невід'ємним числом",
+                    400,
+                )
+            order_total = parsed_total.quantize(_TWO_DP, rounding=ROUND_HALF_UP)
 
             if event_type in ("order.created", "order.pos_created"):
-                orders_count += 1
+                if _claim_order_state_in_tx(cur, order_id, "created"):
+                    orders_count += 1
                 last_order_at = datetime.now(UTC)
                 _log_communication_in_tx(
                     cur,
@@ -523,8 +704,9 @@ def ingest_outbox_event(event: dict) -> dict:
                 communications_created += 1
 
             elif event_type == "payment.succeeded":
-                paid_orders_count += 1
-                ltv = (ltv + order_total).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+                if _claim_order_state_in_tx(cur, order_id, "paid"):
+                    paid_orders_count += 1
+                    ltv = (ltv + order_total).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
                 last_order_at = datetime.now(UTC)
                 tracking = payload.get("tracking_number") or order_meta.get(
                     "tracking_number"
@@ -545,12 +727,13 @@ def ingest_outbox_event(event: dict) -> dict:
                 communications_created += 1
 
             elif event_type == "order.refunded":
-                if paid_orders_count > 0:
-                    paid_orders_count -= 1
-                ltv = max(
-                    Decimal("0.00"),
-                    (ltv - order_total).quantize(_TWO_DP, rounding=ROUND_HALF_UP),
-                )
+                if _claim_order_state_in_tx(cur, order_id, "refunded"):
+                    if paid_orders_count > 0:
+                        paid_orders_count -= 1
+                    ltv = max(
+                        Decimal("0.00"),
+                        (ltv - order_total).quantize(_TWO_DP, rounding=ROUND_HALF_UP),
+                    )
                 _log_communication_in_tx(
                     cur,
                     customer_id=cust["id"],
@@ -569,7 +752,9 @@ def ingest_outbox_event(event: dict) -> dict:
                 new_status = str(
                     payload.get("status") or order_meta.get("status") or ""
                 )
-                if payload.get("mark_paid") is True:
+                if payload.get("mark_paid") is True and _claim_order_state_in_tx(
+                    cur, order_id, "paid"
+                ):
                     paid_orders_count += 1
                     ltv = (ltv + order_total).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
                 _log_communication_in_tx(
@@ -692,40 +877,54 @@ def sync_backfill_customers(req: BackfillSyncRequest) -> dict:
                 phone=item.phone,
                 tier=item.tier,
             )
-            effective_tier = "vip" if "vip" in (cust["tier"], item.tier) else "standard"
-            ltv = Decimal(str(item.lifetime_value)).quantize(
+            existing_orders = int(cust["orders_count"])
+            existing_paid = int(cust["paid_orders_count"])
+            existing_ltv = Decimal(str(cust["lifetime_value"])).quantize(
                 _TWO_DP, rounding=ROUND_HALF_UP
             )
+            incoming_ltv = Decimal(str(item.lifetime_value)).quantize(
+                _TWO_DP, rounding=ROUND_HALF_UP
+            )
+            kept_orders = max(existing_orders, item.orders_count)
+            kept_paid = max(existing_paid, item.paid_orders_count)
+            kept_ltv = max(existing_ltv, incoming_ltv)
+            effective_tier = "vip" if "vip" in (cust["tier"], item.tier) else "standard"
             aov, new_tier, new_segment, just_promoted = compute_customer_metrics(
-                ltv,
-                item.paid_orders_count,
+                kept_ltv,
+                kept_paid,
                 current_tier=effective_tier,
             )
             vip_promoted_at = (
                 datetime.now(UTC) if just_promoted else cust["vip_promoted_at"]
             )
+            existing_last = _ensure_utc(cust["last_order_at"])
+            incoming_last = _ensure_utc(item.last_order_at)
+            if existing_last is not None and incoming_last is not None:
+                kept_last_order = max(existing_last, incoming_last)
+            else:
+                kept_last_order = incoming_last or existing_last
             cur.execute(
                 """
                 UPDATE crm_customers
-                SET orders_count = GREATEST(orders_count, %s),
-                    paid_orders_count = GREATEST(paid_orders_count, %s),
-                    lifetime_value = GREATEST(lifetime_value, %s),
+                SET orders_count = %s,
+                    paid_orders_count = %s,
+                    lifetime_value = %s,
                     avg_order_value = %s,
                     tier = %s,
                     segment = %s,
-                    last_order_at = COALESCE(%s, last_order_at),
+                    last_order_at = %s,
                     vip_promoted_at = %s,
                     updated_at = now()
                 WHERE id = %s
                 """,
                 (
-                    item.orders_count,
-                    item.paid_orders_count,
-                    ltv,
+                    kept_orders,
+                    kept_paid,
+                    kept_ltv,
                     aov,
                     new_tier,
                     new_segment,
-                    item.last_order_at,
+                    kept_last_order,
                     vip_promoted_at,
                     cust["id"],
                 ),
@@ -736,8 +935,8 @@ def sync_backfill_customers(req: BackfillSyncRequest) -> dict:
                     {
                         "external_user_id": item.external_user_id,
                         "email": item.email,
-                        "lifetime_value": ltv,
-                        "paid_orders_count": item.paid_orders_count,
+                        "lifetime_value": kept_ltv,
+                        "paid_orders_count": kept_paid,
                     }
                 )
 
@@ -793,7 +992,10 @@ def get_crm_overview() -> dict:
         cur.execute(
             """
             SELECT COUNT(*) AS communications_sent,
-                   (SELECT COUNT(*) FROM processed_events) AS processed_events_count,
+                   (
+                       SELECT COUNT(*) FROM processed_events
+                       WHERE source_service <> %s
+                   ) AS processed_events_count,
                    (
                        SELECT COUNT(*) FROM crm_deals WHERE status = 'open'
                    ) AS open_deals,
@@ -815,7 +1017,8 @@ def get_crm_overview() -> dict:
                        SELECT COUNT(*) FROM crm_catalog_products
                    ) AS catalog_products_count
             FROM crm_communications
-            """
+            """,
+            (_ORDER_STATE_SOURCE,),
         )
         comm_kpi = cur.fetchone()
 
@@ -1102,9 +1305,25 @@ def update_customer(
     req: CustomerUpdateRequest,
     *,
     operator_id: int | None = None,
+    operator: dict | None = None,
 ) -> dict:
     """Оновити 3NF-теги, сегмент, B2B-реквізити або VIP-рівень клієнта."""
     from commerce_service import fetch_customer_tags_map, sync_customer_tags_in_tx
+
+    if operator is not None:
+        assert_operator_permission(operator, "can_manage_deals", "can_manage_tickets")
+        requires_commercial_priv = (
+            req.tier is not None
+            or req.company_id is not None
+            or req.owner_operator_id is not None
+            or req.lifecycle_stage == "vip"
+            or req.segment == "vip"
+        )
+        if requires_commercial_priv:
+            assert_operator_permission(operator, "can_manage_deals")
+        effective_operator_id = operator["id"]
+    else:
+        effective_operator_id = operator_id
 
     vip_target: dict | None = None
     with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
@@ -1145,7 +1364,7 @@ def update_customer(
                 cur,
                 customer_id=customer_id,
                 raw_tags=req.tags,
-                operator_id=operator_id,
+                operator_id=effective_operator_id,
             )
             compat_tags = synced_slugs
         else:
@@ -1226,6 +1445,7 @@ def add_customer_note(
     req: CustomerNoteCreateRequest,
 ) -> dict:
     """Додати нотатку оператора в 360°-картку клієнта."""
+    assert_operator_permission(operator, "can_manage_tickets", "can_manage_deals")
     with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
         cur.execute("SELECT id FROM crm_customers WHERE id = %s", (customer_id,))
         if cur.fetchone() is None:
@@ -1262,41 +1482,42 @@ def subscribe_back_in_stock_internal(req: InternalBackInStockRequest) -> dict:
             phone=req.phone,
             tier=req.tier,
         )
+        # 1. Ідемпотентно вставляємо активну підписку під частковий унікальний індекс
         cur.execute(
             """
-            SELECT id, variant_id, sku, product_id, product_name, size, color,
-                   status, created_at, notified_at
-            FROM back_in_stock_subscriptions
-            WHERE external_user_id = %s AND variant_id = %s AND status = 'active'
+            INSERT INTO back_in_stock_subscriptions (
+                customer_id, external_user_id, variant_id, sku,
+                product_id, product_name, size, color, status
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'active')
+            ON CONFLICT (external_user_id, variant_id) WHERE status = 'active'
+            DO NOTHING
+            RETURNING id, variant_id, sku, product_id, product_name, size, color,
+                      status, created_at, notified_at
             """,
-            (req.external_user_id, req.variant_id),
+            (
+                cust["id"],
+                req.external_user_id,
+                req.variant_id,
+                req.sku,
+                req.product_id,
+                req.product_name,
+                req.size,
+                req.color,
+            ),
         )
-        existing = cur.fetchone()
-        if existing is None:
+        sub = cur.fetchone()
+        if sub is None:
             cur.execute(
                 """
-                INSERT INTO back_in_stock_subscriptions (
-                    customer_id, external_user_id, variant_id, sku,
-                    product_id, product_name, size, color, status
-                )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'active')
-                RETURNING id, variant_id, sku, product_id, product_name, size, color,
-                          status, created_at, notified_at
+                SELECT id, variant_id, sku, product_id, product_name, size, color,
+                       status, created_at, notified_at
+                FROM back_in_stock_subscriptions
+                WHERE external_user_id = %s AND variant_id = %s AND status = 'active'
                 """,
-                (
-                    cust["id"],
-                    req.external_user_id,
-                    req.variant_id,
-                    req.sku,
-                    req.product_id,
-                    req.product_name,
-                    req.size,
-                    req.color,
-                ),
+                (req.external_user_id, req.variant_id),
             )
             sub = cur.fetchone()
-        else:
-            sub = existing
 
         cur.execute(
             """
@@ -1644,6 +1865,7 @@ def update_ticket_operator(
     req: TicketUpdateRequest,
 ) -> dict:
     """Оновити статус, пріоритет або призначеного оператора тікета."""
+    assert_operator_permission(operator, "can_manage_tickets", "can_manage_deals")
     with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
         cur.execute(
             """
@@ -1702,6 +1924,7 @@ def add_operator_ticket_message(
     body: str,
 ) -> dict:
     """Відповісти клієнту в тікеті й записати повідомлення в crm_communications."""
+    assert_operator_permission(operator, "can_manage_tickets", "can_manage_deals")
     with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
         cur.execute(
             """

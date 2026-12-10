@@ -1,10 +1,20 @@
 """Pydantic v2 DTO-схеми CORPUS CRM (синхронізовані з chk_crm_* у schema.sql)."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+def _ensure_utc(value: datetime | None) -> datetime | None:
+    """Нормалізувати naive/aware datetime до timezone-aware UTC."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
 
 CustomerTier = Literal["standard", "vip"]
 CustomerSegment = Literal["new", "active", "vip", "at_risk"]
@@ -170,8 +180,19 @@ class BackfillCustomerItem(StrictBaseModel):
     tier: CustomerTier = "standard"
     orders_count: int = Field(default=0, ge=0)
     paid_orders_count: int = Field(default=0, ge=0)
-    lifetime_value: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0.00"))
+    lifetime_value: Decimal = Field(
+        default=Decimal("0.00"),
+        ge=Decimal("0.00"),
+        le=Decimal("9999999999.99"),
+        allow_inf_nan=False,
+    )
     last_order_at: datetime | None = None
+
+    @field_validator("last_order_at")
+    @classmethod
+    def normalize_last_order_at(cls, value: datetime | None) -> datetime | None:
+        """Нормалізувати часову мітку останнього замовлення до UTC."""
+        return _ensure_utc(value)
 
 
 class BackfillSyncRequest(StrictBaseModel):

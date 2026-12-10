@@ -7,14 +7,20 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import FastAPI, Header, Query, Request
+import psycopg
+from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi import Path as FastApiPath
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 import service
-from auth_deps import CurrentOperator, ServiceAuth
+from auth_deps import (
+    CurrentOperator,
+    ServiceAuth,
+    require_any_permission,
+    require_permission,
+)
 from commerce_router import router as commerce_router
 from config import crm_settings
 from crypto import verify_timestamped_signature
@@ -108,6 +114,35 @@ async def crm_security_headers(request: Request, call_next):
 async def handle_crm_error(_request: Request, exc: service.CrmError) -> JSONResponse:
     """Перетворити доменний виняток CrmError у чисту JSON-відповідь HTTP."""
     return JSONResponse(status_code=exc.status_code, content={"detail": exc.message})
+
+
+@app.exception_handler(psycopg.errors.ForeignKeyViolation)
+async def handle_fk_violation(
+    _request: Request,
+    _exc: psycopg.errors.ForeignKeyViolation,
+) -> JSONResponse:
+    """Перетворити порушення зовнішнього ключа БД на чистий HTTP 400."""
+    return JSONResponse(
+        status_code=400,
+        content={
+            "detail": (
+                "Вказано неіснуючий пов'язаний запис "
+                "(перевірте ID клієнта, компанії, угоди, тікета або оператора)"
+            )
+        },
+    )
+
+
+@app.exception_handler(psycopg.errors.NumericValueOutOfRange)
+async def handle_numeric_overflow(
+    _request: Request,
+    _exc: psycopg.errors.NumericValueOutOfRange,
+) -> JSONResponse:
+    """Перетворити переповнення числового поля БД на чистий HTTP 400."""
+    return JSONResponse(
+        status_code=400,
+        content={"detail": "Числове значення виходить за допустимі межі"},
+    )
 
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -295,17 +330,20 @@ def crm_customer_360_route(
 def crm_customer_update_route(
     customer_id: Annotated[int, FastApiPath(gt=0)],
     body: CustomerUpdateRequest,
-    operator: CurrentOperator,
+    operator: Annotated[
+        dict,
+        Depends(require_any_permission("can_manage_deals", "can_manage_tickets")),
+    ],
 ) -> dict:
     """Оновити 3NF-теги, сегмент, B2B-прив'язку або VIP-рівень клієнта."""
-    return service.update_customer(customer_id, body, operator_id=operator["id"])
+    return service.update_customer(customer_id, body, operator=operator)
 
 
 @app.post("/api/v1/crm/customers/{customer_id}/notes", status_code=201, tags=["crm"])
 def crm_customer_note_route(
     customer_id: Annotated[int, FastApiPath(gt=0)],
     body: CustomerNoteCreateRequest,
-    operator: CurrentOperator,
+    operator: Annotated[dict, Depends(require_permission("can_manage_tickets"))],
 ) -> dict:
     """Додати нотатку оператора до картки клієнта."""
     return service.add_customer_note(customer_id, operator, body)
@@ -325,7 +363,7 @@ def crm_tickets_route(
 def crm_ticket_update_route(
     ticket_id: Annotated[int, FastApiPath(gt=0)],
     body: TicketUpdateRequest,
-    operator: CurrentOperator,
+    operator: Annotated[dict, Depends(require_permission("can_manage_tickets"))],
 ) -> dict:
     """Змінити статус, пріоритет або призначити тікет на оператора."""
     return service.update_ticket_operator(ticket_id, operator, body)
@@ -335,7 +373,7 @@ def crm_ticket_update_route(
 def crm_ticket_reply_route(
     ticket_id: Annotated[int, FastApiPath(gt=0)],
     body: TicketMessageCreateRequest,
-    operator: CurrentOperator,
+    operator: Annotated[dict, Depends(require_permission("can_manage_tickets"))],
 ) -> dict:
     """Надіслати відповідь оператора клієнту в треді тікета."""
     return service.add_operator_ticket_message(ticket_id, operator, body.body)

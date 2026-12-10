@@ -7,13 +7,16 @@ import pytest
 from pydantic import ValidationError
 
 from commerce_schemas import (
+    CatalogVariantSyncItem,
     CompanyCreateRequest,
     DealCreateRequest,
     DealItemCreateRequest,
+    DealUpdateRequest,
     PipelineCreateRequest,
     PipelineStageCreateRequest,
     TagCreateRequest,
     TaskCreateRequest,
+    TaskUpdateRequest,
 )
 from commerce_service import (
     calculate_deal_item_total,
@@ -179,3 +182,68 @@ def test_commerce_schemas_strict_validation() -> None:
             name="Valid",
             extra_hack=True,  # type: ignore[call-arg]
         )
+
+
+def test_commerce_schemas_reject_inf_nan_overflow_and_normalize_naive_dates() -> None:
+    """Грошові DTO блокують NaN/Infinity/переповнення, а дати нормалізуються в UTC."""
+    # 1. NaN, Infinity та переповнення NUMERIC відхиляються ValidationError
+    for bad_amount in (
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+        Decimal("NaN"),
+        Decimal("10000000000.00"),
+    ):
+        with pytest.raises(ValidationError):
+            DealCreateRequest(
+                pipeline_id=1, customer_id=1, title="Deal", amount=bad_amount
+            )
+        with pytest.raises(ValidationError):
+            DealUpdateRequest(amount=bad_amount)
+
+    for bad_price in (Decimal("Infinity"), Decimal("NaN"), Decimal("100000000.00")):
+        with pytest.raises(ValidationError):
+            DealItemCreateRequest(
+                sku_snapshot="CT-1",
+                product_name="Coat",
+                unit_price=bad_price,
+            )
+        with pytest.raises(ValidationError):
+            CatalogVariantSyncItem(
+                external_variant_id=1,
+                sku="CT-1",
+                size="M",
+                color="Black",
+                unit_price=bad_price,
+            )
+
+    with pytest.raises(CrmError):
+        calculate_deal_item_total(Decimal("Infinity"), 1, Decimal("0.00"))
+    with pytest.raises(CrmError):
+        calculate_deal_item_total(Decimal("100.00"), 1, Decimal("NaN"))
+
+    # 2. Змішані naive та aware дати коректно нормалізуються в UTC без TypeError
+    aware_due = datetime(2026, 12, 15, 14, 0, tzinfo=UTC)
+    naive_rem_ok = datetime(2026, 12, 15, 12, 0)
+    naive_rem_late = datetime(2026, 12, 15, 16, 0)
+
+    valid_task = TaskCreateRequest(
+        title="Перевірити примірку",
+        due_at=aware_due,
+        reminder_at=naive_rem_ok,
+    )
+    assert valid_task.due_at.tzinfo == UTC
+    assert valid_task.reminder_at is not None
+    assert valid_task.reminder_at.tzinfo == UTC
+
+    with pytest.raises(ValidationError):
+        TaskCreateRequest(
+            title="Пізнє нагадування",
+            due_at=aware_due,
+            reminder_at=naive_rem_late,
+        )
+
+    upd = TaskUpdateRequest(due_at=aware_due, reminder_at=naive_rem_ok)
+    assert upd.reminder_at is not None
+    assert upd.reminder_at.tzinfo == UTC
+    with pytest.raises(ValidationError):
+        TaskUpdateRequest(due_at=aware_due, reminder_at=naive_rem_late)

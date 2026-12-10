@@ -1,9 +1,10 @@
 """Бізнес-логіка CORPUS CRM v0.3.0: воронки, угоди, B2B, задачі, PIM RO, 3NF-теги."""
 
 import json
+import logging
 import re
 from datetime import UTC, datetime, timedelta
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 import psycopg
 
@@ -27,8 +28,21 @@ from commerce_schemas import (
 from db import escape_ilike, get_crm_connection, money_float
 from service import CrmError
 
+logger = logging.getLogger("corpus_crm.commerce")
 _TWO_DP = Decimal("0.01")
 _HUNDRED = Decimal("100")
+_MAX_DEAL_AMOUNT = Decimal("9999999999.99")
+_PIPELINE_DEFAULT_LOCK_KEY = 8102001
+
+
+def _ensure_utc(value: datetime | None) -> datetime | None:
+    """Нормалізувати naive/aware datetime до timezone-aware UTC."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
 
 _UK_TRANSLIT: dict[str, str] = {
     "а": "a",
@@ -80,9 +94,17 @@ def calculate_deal_item_total(
     discount_percent: Decimal = Decimal("0.00"),
 ) -> Decimal:
     """Порахувати line_total позиції угоди строго в Decimal під chk_crm_deal_items."""
-    # 1. Нормалізуємо ціну та знижку в Decimal (жодних float)
-    price = Decimal(str(unit_price)).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
-    discount = Decimal(str(discount_percent)).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+    # 1. Нормалізуємо ціну та знижку в Decimal (жодних float і NaN/Infinity)
+    try:
+        raw_price = Decimal(str(unit_price))
+        raw_discount = Decimal(str(discount_percent))
+    except (InvalidOperation, ValueError) as exc:
+        raise CrmError("Некоректні числові реквізити позиції угоди", 400) from exc
+    if not raw_price.is_finite() or not raw_discount.is_finite():
+        raise CrmError("Ціна та знижка мають бути скінченними числами", 400)
+
+    price = raw_price.quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+    discount = raw_discount.quantize(_TWO_DP, rounding=ROUND_HALF_UP)
     if price <= Decimal("0.00"):
         raise CrmError("Ціна позиції має бути більшою за 0", 400)
     if quantity < 1 or quantity > 500:
@@ -95,6 +117,8 @@ def calculate_deal_item_total(
     total = (price * Decimal(quantity) * multiplier).quantize(
         _TWO_DP, rounding=ROUND_HALF_UP
     )
+    if total > _MAX_DEAL_AMOUNT:
+        raise CrmError("Сума позиції перевищує максимально допустиме значення", 400)
     return max(Decimal("0.00"), total)
 
 
@@ -300,9 +324,19 @@ def create_pipeline(operator: dict, req: PipelineCreateRequest) -> dict:
     require_permission(operator, "can_manage_pipelines")
     try:
         with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
-            # 1. Якщо нова воронка стає дефолтною, знімаємо прапорець з інших
+            # 1. Серіалізуємо перемикання is_default advisory-локом проти гонок
             if req.is_default:
-                cur.execute("UPDATE crm_pipelines SET is_default = FALSE")
+                cur.execute(
+                    "SELECT pg_advisory_xact_lock(%s)",
+                    (_PIPELINE_DEFAULT_LOCK_KEY,),
+                )
+                cur.execute(
+                    """
+                    UPDATE crm_pipelines
+                    SET is_default = FALSE
+                    WHERE is_default = TRUE
+                    """
+                )
 
             cur.execute(
                 """
@@ -387,6 +421,53 @@ def create_pipeline(operator: dict, req: PipelineCreateRequest) -> dict:
 
 
 # --- 4. УГОДИ, ПОЗИЦІЇ, ІСТОРІЯ ПЕРЕХОДІВ І АВТО-ДІЇ ЕТАПІВ ---
+
+
+def _recalculate_company_ltv(
+    cur,
+    company_id: int | None,
+    *,
+    activate_if_won: bool = False,
+) -> Decimal:
+    """Детерміновано перерахувати lifetime_value B2B-компанії з усіх won-угод."""
+    if company_id is None:
+        return Decimal("0.00")
+
+    # 1. Блокуємо рядок компанії FOR UPDATE для узгодженого оновлення LTV
+    cur.execute(
+        "SELECT id, status FROM crm_companies WHERE id = %s FOR UPDATE",
+        (company_id,),
+    )
+    comp = cur.fetchone()
+    if comp is None:
+        return Decimal("0.00")
+
+    # 2. Рахуємо точну суму всіх виграних угод компанії в Decimal
+    cur.execute(
+        """
+        SELECT COALESCE(SUM(amount), 0.00) AS total_won
+        FROM crm_deals
+        WHERE company_id = %s AND status = 'won'
+        """,
+        (company_id,),
+    )
+    total_won = Decimal(str(cur.fetchone()["total_won"])).quantize(
+        _TWO_DP, rounding=ROUND_HALF_UP
+    )
+    next_status = (
+        "active" if activate_if_won and total_won > Decimal("0.00") else comp["status"]
+    )
+    cur.execute(
+        """
+        UPDATE crm_companies
+        SET lifetime_value = %s,
+            status = %s,
+            updated_at = now()
+        WHERE id = %s
+        """,
+        (total_won, next_status, company_id),
+    )
+    return total_won
 
 
 def _execute_stage_auto_actions_in_tx(
@@ -852,6 +933,9 @@ def create_deal(operator: dict, req: DealCreateRequest) -> dict:
                 ),
             ),
         )
+        if status == "won" and company_id is not None:
+            _recalculate_company_ltv(cur, int(company_id), activate_if_won=True)
+
         executed = _execute_stage_auto_actions_in_tx(
             cur,
             stage=stage,
@@ -872,7 +956,8 @@ def update_deal(deal_id: int, operator: dict, req: DealUpdateRequest) -> dict:
         cur.execute(
             """
             SELECT id, title, company_id, owner_operator_id, external_order_id,
-                   currency, amount, priority, expected_close_date, lost_reason
+                   currency, amount, priority, status, expected_close_date,
+                   lost_reason
             FROM crm_deals
             WHERE id = %s
             FOR UPDATE
@@ -883,6 +968,10 @@ def update_deal(deal_id: int, operator: dict, req: DealUpdateRequest) -> dict:
         if deal is None:
             raise CrmError("Угоду не знайдено", 404)
 
+        old_company_id = deal["company_id"]
+        new_company_id = (
+            req.company_id if req.company_id is not None else deal["company_id"]
+        )
         new_amount = (
             Decimal(str(req.amount)).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
             if req.amount is not None
@@ -905,7 +994,7 @@ def update_deal(deal_id: int, operator: dict, req: DealUpdateRequest) -> dict:
             """,
             (
                 req.title if req.title is not None else deal["title"],
-                req.company_id if req.company_id is not None else deal["company_id"],
+                new_company_id,
                 (
                     req.owner_operator_id
                     if req.owner_operator_id is not None
@@ -928,6 +1017,24 @@ def update_deal(deal_id: int, operator: dict, req: DealUpdateRequest) -> dict:
                 deal_id,
             ),
         )
+
+        # Перераховуємо LTV B2B-компаній у відсортованому порядку ID (deadlock-free)
+        if deal["status"] == "won":
+            affected_companies = sorted(
+                {
+                    int(cid)
+                    for cid in (old_company_id, new_company_id)
+                    if cid is not None
+                }
+            )
+            for cid in affected_companies:
+                _recalculate_company_ltv(
+                    cur,
+                    cid,
+                    activate_if_won=(
+                        new_company_id is not None and cid == int(new_company_id)
+                    ),
+                )
     return get_deal_detail(deal_id)
 
 
@@ -1013,22 +1120,14 @@ def move_deal_stage(
             (target_stage["id"], new_status, won_at, lost_at, lost_reason, deal_id),
         )
 
-        # 3. Якщо B2B-угода щойно виграна — оновлюємо LTV компанії в Decimal
-        if (
-            prev_status != "won"
-            and new_status == "won"
-            and deal["company_id"] is not None
-            and Decimal(str(deal["amount"])) > Decimal("0.00")
-        ):
-            cur.execute(
-                """
-                UPDATE crm_companies
-                SET lifetime_value = lifetime_value + %s,
-                    status = 'active',
-                    updated_at = now()
-                WHERE id = %s
-                """,
-                (deal["amount"], deal["company_id"]),
+        # 3. При вході/виході з won детерміновано перераховуємо LTV B2B-компанії
+        if (prev_status == "won" or new_status == "won") and deal[
+            "company_id"
+        ] is not None:
+            _recalculate_company_ltv(
+                cur,
+                int(deal["company_id"]),
+                activate_if_won=(new_status == "won"),
             )
 
         # 4. Записуємо незмінний аудит переходу, активність і запускаємо авто-дії
@@ -1104,8 +1203,12 @@ def add_deal_item(
     """Додати SKU-позицію в угоду з Decimal-перевіркою та перерахунком суми."""
     require_permission(operator, "can_manage_deals")
     with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
-        cur.execute("SELECT id FROM crm_deals WHERE id = %s FOR UPDATE", (deal_id,))
-        if cur.fetchone() is None:
+        cur.execute(
+            "SELECT id, status, company_id FROM crm_deals WHERE id = %s FOR UPDATE",
+            (deal_id,),
+        )
+        deal = cur.fetchone()
+        if deal is None:
             raise CrmError("Угоду не знайдено", 404)
 
         sku_snapshot = req.sku_snapshot
@@ -1138,9 +1241,11 @@ def add_deal_item(
                 else Decimal(str(variant["unit_price"]))
             )
 
-        assert sku_snapshot is not None
-        assert product_name is not None
-        assert unit_price is not None
+        if not sku_snapshot or not product_name or unit_price is None:
+            raise CrmError(
+                "Недостатньо реквізитів позиції (SKU, назва та ціна обов'язкові)",
+                400,
+            )
 
         # 2. Обчислюємо line_total строго в Decimal і оновлюємо суму угоди
         line_total = calculate_deal_item_total(
@@ -1170,6 +1275,8 @@ def add_deal_item(
         )
         item_id = int(cur.fetchone()["id"])
         _recalc_deal_amount_in_tx(cur, deal_id)
+        if deal["status"] == "won" and deal["company_id"] is not None:
+            _recalculate_company_ltv(cur, int(deal["company_id"]), activate_if_won=True)
 
     detail = get_deal_detail(deal_id)
     detail["created_item_id"] = item_id
@@ -1180,8 +1287,12 @@ def delete_deal_item(deal_id: int, item_id: int, operator: dict) -> dict:
     """Видалити товарну позицію з угоди й перерахувати її загальну суму."""
     require_permission(operator, "can_manage_deals")
     with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
-        cur.execute("SELECT id FROM crm_deals WHERE id = %s FOR UPDATE", (deal_id,))
-        if cur.fetchone() is None:
+        cur.execute(
+            "SELECT id, status, company_id FROM crm_deals WHERE id = %s FOR UPDATE",
+            (deal_id,),
+        )
+        deal = cur.fetchone()
+        if deal is None:
             raise CrmError("Угоду не знайдено", 404)
         cur.execute(
             "DELETE FROM crm_deal_items WHERE id = %s AND deal_id = %s RETURNING id",
@@ -1190,6 +1301,10 @@ def delete_deal_item(deal_id: int, item_id: int, operator: dict) -> dict:
         if cur.fetchone() is None:
             raise CrmError("Позицію угоди не знайдено", 404)
         _recalc_deal_amount_in_tx(cur, deal_id)
+        if deal["status"] == "won" and deal["company_id"] is not None:
+            _recalculate_company_ltv(
+                cur, int(deal["company_id"]), activate_if_won=False
+            )
     return get_deal_detail(deal_id)
 
 
@@ -1599,9 +1714,43 @@ def list_tasks(
         return [_format_task_row(r, now_utc) for r in cur.fetchall()]
 
 
+def _fetch_task_by_id(cur, task_id: int) -> dict:
+    """Завантажити одну задачу crm_tasks за первинним ключем без ліміту списку."""
+    cur.execute(
+        """
+        SELECT t.id, t.title, t.description, t.task_type, t.priority,
+               t.status, t.assigned_operator_id,
+               op.full_name AS assignee_name,
+               t.escalate_to_operator_id,
+               esc.full_name AS escalate_to_name,
+               t.customer_id, c.full_name AS customer_name,
+               t.company_id, t.deal_id, d.title AS deal_title,
+               t.ticket_id, t.due_at, t.reminder_at, t.escalated_at,
+               t.completed_at, t.created_at, t.updated_at
+        FROM crm_tasks t
+        JOIN crm_operators op ON op.id = t.assigned_operator_id
+        LEFT JOIN crm_operators esc ON esc.id = t.escalate_to_operator_id
+        LEFT JOIN crm_customers c ON c.id = t.customer_id
+        LEFT JOIN crm_deals d ON d.id = t.deal_id
+        WHERE t.id = %s
+        """,
+        (task_id,),
+    )
+    row = cur.fetchone()
+    if row is None:
+        raise CrmError("Задачу не знайдено", 404)
+    return _format_task_row(row, datetime.now(UTC))
+
+
 def create_task(operator: dict, req: TaskCreateRequest) -> dict:
     """Створити задачу оператора з автовизначенням керівника для ескалації."""
+    require_permission(operator, "can_manage_tasks")
     assigned_id = req.assigned_operator_id or operator["id"]
+    due_at = _ensure_utc(req.due_at)
+    reminder_at = _ensure_utc(req.reminder_at)
+    if due_at is not None and reminder_at is not None and reminder_at > due_at:
+        raise CrmError("reminder_at не може бути пізніше due_at", 400)
+
     with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
         # 1. Перевіряємо виконавця і підтягуємо manager_operator_id за замовчуванням
         cur.execute(
@@ -1618,7 +1767,7 @@ def create_task(operator: dict, req: TaskCreateRequest) -> dict:
             else assignee["manager_operator_id"]
         )
 
-        # 2. Вставляємо задачу в crm_tasks
+        # 2. Вставляємо задачу в crm_tasks та повертаємо її напряму за id
         cur.execute(
             """
             INSERT INTO crm_tasks (
@@ -1645,23 +1794,34 @@ def create_task(operator: dict, req: TaskCreateRequest) -> dict:
                 req.company_id,
                 req.deal_id,
                 req.ticket_id,
-                req.due_at,
-                req.reminder_at,
+                due_at,
+                reminder_at,
             ),
         )
         task_id = int(cur.fetchone()["id"])
+        task = _fetch_task_by_id(cur, task_id)
 
-    tasks = [t for t in list_tasks(limit=200) if t["id"] == task_id]
-    return {"task": tasks[0]}
+    return {"task": task}
 
 
 def update_task(task_id: int, operator: dict, req: TaskUpdateRequest) -> dict:
-    """Оновити статус, пріоритет, дедлайн або виконавця задачі."""
+    """Оновити статус, пріоритет, дедлайн або виконавця задачі з аудитом оператора."""
+    require_permission(operator, "can_manage_tasks")
+    perms = operator.get("permissions") or {}
+    can_manage_any_task = bool(
+        perms.get("is_admin")
+        or operator.get("role") == "admin"
+        or perms.get("can_escalate_tasks")
+        or perms.get("can_manage_deals")
+    )
+
     with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
+        # 1. Блокуємо задачу FOR UPDATE і перевіряємо права оператора на зміну
         cur.execute(
             """
             SELECT id, title, description, priority, status,
-                   assigned_operator_id, escalate_to_operator_id,
+                   assigned_operator_id, created_by_operator_id,
+                   escalate_to_operator_id, customer_id, company_id, deal_id,
                    due_at, reminder_at, completed_at
             FROM crm_tasks
             WHERE id = %s
@@ -1673,20 +1833,46 @@ def update_task(task_id: int, operator: dict, req: TaskUpdateRequest) -> dict:
         if task is None:
             raise CrmError("Задачу не знайдено", 404)
 
-        new_due = req.due_at if req.due_at is not None else task["due_at"]
-        new_rem = (
+        if not can_manage_any_task:
+            if operator["id"] not in (
+                task["assigned_operator_id"],
+                task["created_by_operator_id"],
+            ):
+                raise CrmError(
+                    "Оператор підтримки може змінювати лише власні задачі",
+                    403,
+                )
+            if (
+                req.assigned_operator_id is not None
+                and req.assigned_operator_id != task["assigned_operator_id"]
+                and req.assigned_operator_id != operator["id"]
+            ):
+                raise CrmError(
+                    "Перепризначення задачі іншому оператору потребує вищих прав",
+                    403,
+                )
+
+        # 2. Нормалізуємо naive/aware дати до UTC перед порівнянням дедлайнів
+        new_due = _ensure_utc(req.due_at if req.due_at is not None else task["due_at"])
+        new_rem = _ensure_utc(
             req.reminder_at if req.reminder_at is not None else task["reminder_at"]
         )
-        if new_rem is not None and new_rem > new_due:
+        if new_due is not None and new_rem is not None and new_rem > new_due:
             raise CrmError("reminder_at не може бути пізніше due_at", 400)
 
         new_status = req.status if req.status is not None else task["status"]
+        new_assignee = (
+            req.assigned_operator_id
+            if req.assigned_operator_id is not None
+            else task["assigned_operator_id"]
+        )
         completed_at = (
             datetime.now(UTC)
             if new_status == "done" and task["completed_at"] is None
             else (None if new_status != "done" else task["completed_at"])
         )
 
+        # 3. Оновлюємо задачу та фіксуємо аудит дій оператора
         cur.execute(
             """
             UPDATE crm_tasks
@@ -1707,11 +1893,7 @@ def update_task(task_id: int, operator: dict, req: TaskUpdateRequest) -> dict:
                 req.description if req.description is not None else task["description"],
                 req.priority if req.priority is not None else task["priority"],
                 new_status,
-                (
-                    req.assigned_operator_id
-                    if req.assigned_operator_id is not None
-                    else task["assigned_operator_id"]
-                ),
+                new_assignee,
                 (
                     req.escalate_to_operator_id
                     if req.escalate_to_operator_id is not None
@@ -1723,9 +1905,37 @@ def update_task(task_id: int, operator: dict, req: TaskUpdateRequest) -> dict:
                 task_id,
             ),
         )
+        if task["customer_id"] is not None:
+            cur.execute(
+                """
+                INSERT INTO crm_activities (
+                    customer_id, company_id, deal_id, operator_id,
+                    activity_type, direction, subject, details
+                )
+                VALUES (%s, %s, %s, %s, 'system', 'internal', %s, %s)
+                """,
+                (
+                    task["customer_id"],
+                    task["company_id"],
+                    task["deal_id"],
+                    operator["id"],
+                    f"Оновлено задачу #{task_id}: {new_status}"[:200],
+                    (
+                        f"Оператор {operator['full_name']} змінив статус задачі "
+                        f"з «{task['status']}» на «{new_status}»."
+                    ),
+                ),
+            )
+        logger.info(
+            "Задачу #%s оновлено оператором id=%s (статус %s -> %s)",
+            task_id,
+            operator["id"],
+            task["status"],
+            new_status,
+        )
+        updated_task = _fetch_task_by_id(cur, task_id)
 
-    tasks = [t for t in list_tasks(limit=200) if t["id"] == task_id]
-    return {"task": tasks[0]}
+    return {"task": updated_task}
 
 
 def escalate_overdue_tasks(operator: dict) -> dict:
@@ -1827,6 +2037,7 @@ def create_customer_activity(
     req: ActivityCreateRequest,
 ) -> dict:
     """Додати запис дзвінка, примірки чи зустрічі в 360° Timeline клієнта."""
+    require_permission(operator, "can_manage_tickets")
     with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
         cur.execute(
             "SELECT id, company_id FROM crm_customers WHERE id = %s",
@@ -2226,12 +2437,36 @@ def create_tag(operator: dict, req: TagCreateRequest) -> dict:
 
 
 def delete_tag(tag_id: int, operator: dict) -> dict:
-    """Видалити 3NF-тег із crm_tags (каскадно очищає crm_customer_tags)."""
+    """Видалити 3NF-тег із crm_tags і синхронно очистити legacy JSONB tags."""
     require_permission(operator, "can_manage_pipelines")
     with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
-        cur.execute("DELETE FROM crm_tags WHERE id = %s RETURNING id", (tag_id,))
-        if cur.fetchone() is None:
+        # 1. Видаляємо 3NF-тег (каскад очищає crm_customer_tags) і беремо його slug
+        cur.execute(
+            "DELETE FROM crm_tags WHERE id = %s RETURNING id, slug",
+            (tag_id,),
+        )
+        deleted = cur.fetchone()
+        if deleted is None:
             raise CrmError("Тег не знайдено", 404)
+
+        # 2. Видаляємо slug із legacy JSONB-масиву crm_customers.tags
+        slug = deleted["slug"]
+        cur.execute(
+            """
+            UPDATE crm_customers
+            SET tags = COALESCE(
+                    (
+                        SELECT jsonb_agg(elem)
+                        FROM jsonb_array_elements_text(tags) AS elem
+                        WHERE elem <> %s
+                    ),
+                    '[]'::jsonb
+                ),
+                updated_at = now()
+            WHERE jsonb_typeof(tags) = 'array' AND tags ? %s
+            """,
+            (slug, slug),
+        )
     return {"deleted": True, "tag_id": tag_id}
 
 

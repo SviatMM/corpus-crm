@@ -2,10 +2,10 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Path, Query
+from fastapi import APIRouter, Depends, Path, Query
 
 import commerce_service
-from auth_deps import CurrentOperator, ServiceAuth
+from auth_deps import CurrentOperator, ServiceAuth, require_permission
 from commerce_schemas import (
     ActivityCreateRequest,
     CatalogSyncRequest,
@@ -26,6 +26,12 @@ from commerce_schemas import (
 
 router = APIRouter()
 
+PipelinesOperator = Annotated[dict, Depends(require_permission("can_manage_pipelines"))]
+DealsOperator = Annotated[dict, Depends(require_permission("can_manage_deals"))]
+TasksOperator = Annotated[dict, Depends(require_permission("can_manage_tasks"))]
+EscalationOperator = Annotated[dict, Depends(require_permission("can_escalate_tasks"))]
+TicketsOperator = Annotated[dict, Depends(require_permission("can_manage_tickets"))]
+
 
 # --- 1. ВОРОНКИ Й ЕТАПИ ---
 
@@ -39,7 +45,7 @@ def list_pipelines_route(_operator: CurrentOperator) -> dict:
 @router.post("/api/v1/crm/pipelines", status_code=201, tags=["pipelines"])
 def create_pipeline_route(
     body: PipelineCreateRequest,
-    operator: CurrentOperator,
+    operator: PipelinesOperator,
 ) -> dict:
     """Створити нову кастомну воронку продажів (право can_manage_pipelines)."""
     return commerce_service.create_pipeline(operator, body)
@@ -74,7 +80,7 @@ def list_deals_route(
 @router.post("/api/v1/crm/deals", status_code=201, tags=["deals"])
 def create_deal_route(
     body: DealCreateRequest,
-    operator: CurrentOperator,
+    operator: DealsOperator,
 ) -> dict:
     """Створити нову комерційну угоду в обраній воронці."""
     return commerce_service.create_deal(operator, body)
@@ -93,7 +99,7 @@ def get_deal_detail_route(
 def update_deal_route(
     deal_id: Annotated[int, Path(gt=0)],
     body: DealUpdateRequest,
-    operator: CurrentOperator,
+    operator: DealsOperator,
 ) -> dict:
     """Оновити реквізити комерційної угоди."""
     return commerce_service.update_deal(deal_id, operator, body)
@@ -103,7 +109,7 @@ def update_deal_route(
 def move_deal_stage_route(
     deal_id: Annotated[int, Path(gt=0)],
     body: DealMoveStageRequest,
-    operator: CurrentOperator,
+    operator: DealsOperator,
 ) -> dict:
     """Перемістити угоду на інший етап із аудитом та виконанням авто-дій."""
     return commerce_service.move_deal_stage(deal_id, operator, body)
@@ -113,7 +119,7 @@ def move_deal_stage_route(
 def add_deal_item_route(
     deal_id: Annotated[int, Path(gt=0)],
     body: DealItemCreateRequest,
-    operator: CurrentOperator,
+    operator: DealsOperator,
 ) -> dict:
     """Додати SKU-позицію в угоду з автоматичним перерахунком суми."""
     return commerce_service.add_deal_item(deal_id, operator, body)
@@ -123,7 +129,7 @@ def add_deal_item_route(
 def delete_deal_item_route(
     deal_id: Annotated[int, Path(gt=0)],
     item_id: Annotated[int, Path(gt=0)],
-    operator: CurrentOperator,
+    operator: DealsOperator,
 ) -> dict:
     """Видалити позицію з угоди та перерахувати її загальну суму."""
     return commerce_service.delete_deal_item(deal_id, item_id, operator)
@@ -150,7 +156,7 @@ def list_companies_route(
 @router.post("/api/v1/crm/companies", status_code=201, tags=["companies"])
 def create_company_route(
     body: CompanyCreateRequest,
-    operator: CurrentOperator,
+    operator: DealsOperator,
 ) -> dict:
     """Створити нову B2B-компанію в crm_companies."""
     return commerce_service.create_company(operator, body)
@@ -160,7 +166,7 @@ def create_company_route(
 def update_company_route(
     company_id: Annotated[int, Path(gt=0)],
     body: CompanyUpdateRequest,
-    operator: CurrentOperator,
+    operator: DealsOperator,
 ) -> dict:
     """Оновити реквізити або статус B2B-компанії."""
     return commerce_service.update_company(company_id, operator, body)
@@ -169,7 +175,7 @@ def update_company_route(
 @router.post("/api/v1/crm/customers", status_code=201, tags=["crm"])
 def create_cold_customer_route(
     body: CustomerCreateRequest,
-    operator: CurrentOperator,
+    operator: DealsOperator,
 ) -> dict:
     """Створити холодного B2B-ліда або контакт у crm_customers без store_db ID."""
     return commerce_service.create_cold_customer(operator, body)
@@ -200,14 +206,14 @@ def list_tasks_route(
 @router.post("/api/v1/crm/tasks", status_code=201, tags=["tasks"])
 def create_task_route(
     body: TaskCreateRequest,
-    operator: CurrentOperator,
+    operator: TasksOperator,
 ) -> dict:
     """Створити нову задачу оператора з дедлайном і ескалацією."""
     return commerce_service.create_task(operator, body)
 
 
 @router.post("/api/v1/crm/tasks/escalate-overdue", tags=["tasks"])
-def escalate_overdue_tasks_route(operator: CurrentOperator) -> dict:
+def escalate_overdue_tasks_route(operator: EscalationOperator) -> dict:
     """Ескалувати всі прострочені задачі (право can_escalate_tasks)."""
     return commerce_service.escalate_overdue_tasks(operator)
 
@@ -216,7 +222,7 @@ def escalate_overdue_tasks_route(operator: CurrentOperator) -> dict:
 def update_task_route(
     task_id: Annotated[int, Path(gt=0)],
     body: TaskUpdateRequest,
-    operator: CurrentOperator,
+    operator: TasksOperator,
 ) -> dict:
     """Оновити статус, пріоритет, дедлайн або виконавця задачі."""
     return commerce_service.update_task(task_id, operator, body)
@@ -239,7 +245,7 @@ def list_customer_activities_route(
 def create_customer_activity_route(
     customer_id: Annotated[int, Path(gt=0)],
     body: ActivityCreateRequest,
-    operator: CurrentOperator,
+    operator: TicketsOperator,
 ) -> dict:
     """Додати дзвінок, примірку або зустріч у 360° Timeline клієнта."""
     return commerce_service.create_customer_activity(customer_id, operator, body)
@@ -284,7 +290,7 @@ def get_meta_route(_operator: CurrentOperator) -> dict:
 @router.post("/api/v1/crm/tags", status_code=201, tags=["meta"])
 def create_tag_route(
     body: TagCreateRequest,
-    operator: CurrentOperator,
+    operator: DealsOperator,
 ) -> dict:
     """Створити новий 3NF-тег у довіднику crm_tags."""
     return commerce_service.create_tag(operator, body)
@@ -293,7 +299,7 @@ def create_tag_route(
 @router.delete("/api/v1/crm/tags/{tag_id}", tags=["meta"])
 def delete_tag_route(
     tag_id: Annotated[int, Path(gt=0)],
-    operator: CurrentOperator,
+    operator: PipelinesOperator,
 ) -> dict:
     """Видалити 3NF-тег із crm_tags."""
     return commerce_service.delete_tag(tag_id, operator)
@@ -302,7 +308,7 @@ def delete_tag_route(
 @router.post("/api/v1/crm/templates", status_code=201, tags=["meta"])
 def create_template_route(
     body: TemplateCreateRequest,
-    operator: CurrentOperator,
+    operator: PipelinesOperator,
 ) -> dict:
     """Створити шаблон повідомлення у crm_message_templates."""
     return commerce_service.create_template(operator, body)
@@ -312,7 +318,7 @@ def create_template_route(
 def update_template_route(
     template_id: Annotated[int, Path(gt=0)],
     body: TemplateUpdateRequest,
-    operator: CurrentOperator,
+    operator: PipelinesOperator,
 ) -> dict:
     """Оновити шаблон повідомлення у crm_message_templates."""
     return commerce_service.update_template(template_id, operator, body)

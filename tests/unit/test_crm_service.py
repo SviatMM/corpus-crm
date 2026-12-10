@@ -17,12 +17,18 @@ from crypto import (
     verify_timestamped_signature,
 )
 from schemas import (
+    BackfillCustomerItem,
     CustomerNoteCreateRequest,
     CustomerUpdateRequest,
     OperatorLoginRequest,
     TicketUpdateRequest,
 )
-from service import compute_customer_metrics
+from service import (
+    CrmError,
+    _build_operator_permissions,
+    assert_operator_permission,
+    compute_customer_metrics,
+)
 
 # --- 1. КРИПТОГРАФІЯ: PBKDF2, СЕСІЇ, SERVICE KEY ТА TIMESTAMP-HMAC ---
 
@@ -241,3 +247,58 @@ def test_crm_schemas_validation_and_mass_assignment_guard() -> None:
         CustomerNoteCreateRequest(body="   ")
     with pytest.raises(ValidationError):
         TicketUpdateRequest(status="invalid_status")  # type: ignore[arg-type]
+
+
+def test_backfill_schema_rejects_inf_nan_and_overflow() -> None:
+    """BackfillCustomerItem відхиляє NaN, Infinity та LTV > 9999999999.99."""
+    for bad_ltv in (
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+        Decimal("NaN"),
+        Decimal("10000000000.00"),
+    ):
+        with pytest.raises(ValidationError):
+            BackfillCustomerItem(
+                external_user_id=10,
+                email="user@corpusterrae.ua",
+                full_name="Тест Клієнт",
+                lifetime_value=bad_ltv,
+            )
+
+
+def test_operator_permissions_matrix_blocks_readonly_analyst() -> None:
+    """Роль analyst не має жодних прав запису, а support має лише тікети/задачі."""
+    # 1. Будуємо матрицю прав для analyst і support
+    analyst_perms = _build_operator_permissions(
+        {
+            "role": "analyst",
+            "can_manage_pipelines": False,
+            "can_manage_deals": False,
+            "can_escalate_tasks": False,
+            "can_export_pii": False,
+            "is_admin": False,
+        }
+    )
+    support_perms = _build_operator_permissions(
+        {
+            "role": "support",
+            "can_manage_pipelines": False,
+            "can_manage_deals": False,
+            "can_escalate_tasks": False,
+            "can_export_pii": False,
+            "is_admin": False,
+        }
+    )
+
+    assert all(v is False for v in analyst_perms.values())
+    assert support_perms["can_manage_tickets"] is True
+    assert support_perms["can_manage_tasks"] is True
+    assert support_perms["can_manage_deals"] is False
+    assert support_perms["can_manage_pipelines"] is False
+
+    # 2. assert_operator_permission блокує analyst на будь-якому write-праві (403)
+    analyst = {"role": "analyst", "permissions": analyst_perms}
+    for flag in ("can_manage_tickets", "can_manage_tasks", "can_manage_deals"):
+        with pytest.raises(CrmError) as exc_info:
+            assert_operator_permission(analyst, flag)
+        assert exc_info.value.status_code == 403
