@@ -81,6 +81,19 @@ function syncNavHighlight() {
   }
 }
 
+function applyExternalLinks(cfg) {
+  if (!cfg) return;
+  const setSafeHref = (id, url) => {
+    const node = document.getElementById(id);
+    if (node && typeof url === "string" && /^https?:\/\//.test(url)) {
+      node.setAttribute("href", url);
+    }
+  };
+  setSafeHref("login-store-link", cfg.store_public_url);
+  setSafeHref("store-back-link", cfg.store_public_url);
+  setSafeHref("bank-back-link", cfg.bank_public_url);
+}
+
 function updateSidebarBadges(ov) {
   if (!ov) return;
   const setBadge = (id, count) => {
@@ -97,11 +110,7 @@ function updateSidebarBadges(ov) {
   setBadge("nav-count-companies", ov.companies_count);
   setBadge("nav-count-tasks", ov.open_tasks);
   setBadge("nav-count-catalog", ov.catalog_products_count);
-
-  const storeLink = document.getElementById("store-back-link");
-  if (storeLink && ov.store_public_url && /^https?:\/\//.test(ov.store_public_url)) {
-    storeLink.setAttribute("href", ov.store_public_url);
-  }
+  applyExternalLinks(ov);
 }
 
 async function loadCurrentView() {
@@ -228,6 +237,10 @@ function renderCmdResults(rawQuery) {
 async function bootstrap() {
   applyTheme(crmState.theme);
   setUnauthorizedHandler(() => renderShell());
+  crmApi
+    .health()
+    .then(applyExternalLinks)
+    .catch(() => {});
 
   const toggleTheme = () => applyTheme(crmState.theme === "dark" ? "light" : "dark");
   document.getElementById("btn-theme-toggle")?.addEventListener("click", toggleTheme);
@@ -314,6 +327,7 @@ async function bootstrap() {
     try {
       const me = await crmApi.me();
       crmState.operator = me.operator;
+      applyExternalLinks(me);
       renderShell();
       await loadCurrentView();
       return;

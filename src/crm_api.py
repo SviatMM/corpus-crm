@@ -2,10 +2,12 @@
 
 import json
 import logging
+import re
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import psycopg
 from fastapi import Cookie, Depends, FastAPI, Header, Query, Request, Response
@@ -27,6 +29,31 @@ from commerce_router import router as commerce_router
 from config import crm_settings
 from crypto import verify_timestamped_signature
 from db import check_crm_db_connection, close_crm_pool, init_crm_db
+from response_schemas import (
+    BackfillSyncResponse,
+    BackInStockListResponse,
+    CommunicationsListResponse,
+    Customer360Response,
+    CustomerNoteCreatedResponse,
+    CustomersListResponse,
+    CustomerUpdateResponse,
+    EventIngestResponse,
+    HealthResponse,
+    InternalBackInStockListResponse,
+    InternalBackInStockSubscribeResponse,
+    InternalBackInStockUnsubscribeResponse,
+    InternalNotificationsListResponse,
+    InternalTicketResponse,
+    InternalTicketsListResponse,
+    LogoutResponse,
+    OperatorLoginResponse,
+    OperatorMeResponse,
+    OperatorTicketReplyResponse,
+    OverviewResponse,
+    TicketMessageCreatedResponse,
+    TicketsListResponse,
+    TicketUpdateResponse,
+)
 from schemas import (
     BackfillSyncRequest,
     CustomerNoteCreateRequest,
@@ -40,6 +67,7 @@ from schemas import (
 )
 
 STATIC_DIR = Path(__file__).parent / "static"
+_SAFE_REQUEST_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")
 http_logger = logging.getLogger("corpus_crm.http")
 
 _CRM_CSP = (
@@ -70,6 +98,16 @@ if crm_settings.log_sql:
         format="%(asctime)s %(message)s",
         datefmt="%H:%M:%S",
     )
+
+
+def _resolve_request_id(raw_value: str | None) -> str:
+    """Перевірити безпечний вхідний X-Request-ID або згенерувати 16-hex UUID."""
+    # 1. Приймаємо лише ASCII буквено-цифровий ID з дефісом/підкресленням (<= 64)
+    if raw_value is not None and _SAFE_REQUEST_ID_RE.match(raw_value):
+        return raw_value
+
+    # 2. Інакше генеруємо новий трасувальний ідентифікатор запиту
+    return uuid.uuid4().hex[:16]
 
 
 def _docs_urls_for_env(app_env: str) -> dict[str, str | None]:
@@ -106,21 +144,29 @@ app = FastAPI(
 
 @app.middleware("http")
 async def crm_security_headers(request: Request, call_next):
-    """Додати захисні HTTP-заголовки та залогувати API-запити CORPUS CRM."""
+    """Прокинути X-Request-ID, додати заголовки безпеки й залогувати запит CRM."""
+    # 1. Визначаємо безпечний X-Request-ID для кореляції запиту та логів
+    request_id = _resolve_request_id(request.headers.get("x-request-id"))
+    request.state.request_id = request_id
+
     started = time.perf_counter()
     response = await call_next(request)
     elapsed_ms = (time.perf_counter() - started) * 1000.0
 
+    # 2. Логуємо API-запити разом із X-Request-ID і часом обробки
     path = request.url.path
     if crm_settings.log_sql and path.startswith("/api/") and path != "/api/v1/health":
         http_logger.info(
-            "[CRM-HTTP] %s %s -> %s (%.1fms)",
+            "[CRM-HTTP] [%s] %s %s -> %s (%.1fms)",
+            request_id,
             request.method,
             path,
             response.status_code,
             elapsed_ms,
         )
 
+    # 3. Додаємо X-Request-ID та обов'язкові HTTP-заголовки безпеки
+    response.headers["X-Request-ID"] = request_id
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
@@ -173,29 +219,36 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 app.include_router(commerce_router)
 
 
-@app.get("/api/v1/health", tags=["system"])
-def health_route() -> JSONResponse:
+@app.get("/api/v1/health", response_model=HealthResponse, tags=["system"])
+def health_route(response: Response) -> dict[str, str]:
     """Перевірити стан мікросервісу CORPUS CRM та підключення до crm_db."""
     try:
         if check_crm_db_connection():
-            return JSONResponse(
-                status_code=200,
-                content={"status": "ok", "service": "corpus_crm", "db": "connected"},
-            )
-    except Exception:  # noqa: BLE001
-        pass
-    return JSONResponse(
-        status_code=503,
-        content={"status": "error", "service": "corpus_crm", "db": "disconnected"},
-    )
+            return {
+                "status": "ok",
+                "service": "corpus_crm",
+                "db": "connected",
+                "store_public_url": crm_settings.store_public_url,
+                "bank_public_url": crm_settings.bank_public_url,
+            }
+    except (psycopg.Error, OSError, TimeoutError):
+        http_logger.warning("[CRM-HEALTH] Помилка підключення до crm_db")
+    response.status_code = 503
+    return {
+        "status": "error",
+        "service": "corpus_crm",
+        "db": "disconnected",
+        "store_public_url": crm_settings.store_public_url,
+        "bank_public_url": crm_settings.bank_public_url,
+    }
 
 
-@app.post("/api/v1/auth/login", tags=["auth"])
+@app.post("/api/v1/auth/login", response_model=OperatorLoginResponse, tags=["auth"])
 def login_route(
     body: OperatorLoginRequest,
     request: Request,
     response: Response,
-) -> dict:
+) -> dict[str, Any]:
     """Увійти в панель CORPUS CRM, зберегти IP/UA і встановити HttpOnly-кукі."""
     # 1. Витягуємо метадані клієнта й автентифікуємо оператора із захистом lockout
     client_ip = request.client.host if request.client else None
@@ -220,13 +273,17 @@ def login_route(
     return result
 
 
-@app.get("/api/v1/auth/me", tags=["auth"])
-def me_route(operator: CurrentOperator) -> dict:
-    """Повернути профіль поточного авторизованого оператора CRM."""
-    return {"operator": operator}
+@app.get("/api/v1/auth/me", response_model=OperatorMeResponse, tags=["auth"])
+def me_route(operator: CurrentOperator) -> dict[str, Any]:
+    """Повернути профіль поточного авторизованого оператора CRM і публічні URL."""
+    return {
+        "operator": operator,
+        "store_public_url": crm_settings.store_public_url,
+        "bank_public_url": crm_settings.bank_public_url,
+    }
 
 
-@app.post("/api/v1/auth/logout", tags=["auth"])
+@app.post("/api/v1/auth/logout", response_model=LogoutResponse, tags=["auth"])
 def logout_route(
     response: Response,
     _operator: CurrentOperator,
@@ -234,7 +291,7 @@ def logout_route(
     corpus_crm_session: str | None = Cookie(
         default=None, alias=CRM_SESSION_COOKIE_NAME
     ),
-) -> dict:
+) -> dict[str, Any]:
     """Завершити поточну сесію оператора CRM та очистити HttpOnly-кукі."""
     # 1. Витягуємо активний токен (Bearer або HttpOnly-кукі) і відкликаємо сесію
     token = extract_operator_token(authorization, corpus_crm_session)
@@ -251,13 +308,18 @@ def logout_route(
     return result
 
 
-@app.post("/api/v1/events", tags=["service-to-service"])
+@app.post(
+    "/api/v1/events",
+    response_model=EventIngestResponse,
+    response_model_exclude_none=True,
+    tags=["service-to-service"],
+)
 async def ingest_event_route(
     request: Request,
     _auth: ServiceAuth,
     x_corpus_crm_timestamp: str = Header(default="", alias="X-Corpus-Crm-Timestamp"),
     x_corpus_crm_signature: str = Header(default="", alias="X-Corpus-Crm-Signature"),
-) -> dict:
+) -> dict[str, Any]:
     """Прийняти підписану Timestamp-HMAC подію від Outbox Relay магазину."""
     # 1. Читаємо сирі байти тіла та перевіряємо Timestamp-bound HMAC (±300 с)
     raw_body = await request.body()
@@ -278,61 +340,82 @@ async def ingest_event_route(
     return await run_in_threadpool(service.ingest_outbox_event, payload)
 
 
-@app.post("/api/v1/sync/backfill", tags=["service-to-service"])
-def backfill_sync_route(body: BackfillSyncRequest, _auth: ServiceAuth) -> dict:
+@app.post(
+    "/api/v1/sync/backfill",
+    response_model=BackfillSyncResponse,
+    tags=["service-to-service"],
+)
+def backfill_sync_route(
+    body: BackfillSyncRequest, _auth: ServiceAuth
+) -> dict[str, Any]:
     """Синхронізувати існуючих клієнтів і LTV із store_db."""
     return service.sync_backfill_customers(body)
 
 
 @app.post(
-    "/api/v1/internal/back-in-stock", status_code=201, tags=["service-to-service"]
+    "/api/v1/internal/back-in-stock",
+    status_code=201,
+    response_model=InternalBackInStockSubscribeResponse,
+    tags=["service-to-service"],
 )
 def internal_bis_subscribe_route(
     body: InternalBackInStockRequest,
     _auth: ServiceAuth,
-) -> dict:
+) -> dict[str, Any]:
     """Створити підписку клієнта на появу SKU у наявності."""
     return service.subscribe_back_in_stock_internal(body)
 
 
 @app.get(
-    "/api/v1/internal/back-in-stock/{external_user_id}", tags=["service-to-service"]
+    "/api/v1/internal/back-in-stock/{external_user_id}",
+    response_model=InternalBackInStockListResponse,
+    tags=["service-to-service"],
 )
 def internal_bis_list_route(
     external_user_id: Annotated[int, FastApiPath(gt=0)],
     _auth: ServiceAuth,
-) -> dict:
+) -> dict[str, Any]:
     """Повернути підписки Back-in-Stock конкретного клієнта."""
     return service.list_customer_back_in_stock_internal(external_user_id)
 
 
 @app.delete(
     "/api/v1/internal/back-in-stock/{external_user_id}/{variant_id}",
+    response_model=InternalBackInStockUnsubscribeResponse,
     tags=["service-to-service"],
 )
 def internal_bis_delete_route(
     external_user_id: Annotated[int, FastApiPath(gt=0)],
     variant_id: Annotated[int, FastApiPath(gt=0)],
     _auth: ServiceAuth,
-) -> dict:
+) -> dict[str, Any]:
     """Скасувати підписку Back-in-Stock конкретного клієнта."""
     return service.unsubscribe_back_in_stock_internal(external_user_id, variant_id)
 
 
-@app.post("/api/v1/internal/tickets", status_code=201, tags=["service-to-service"])
+@app.post(
+    "/api/v1/internal/tickets",
+    status_code=201,
+    response_model=InternalTicketResponse,
+    tags=["service-to-service"],
+)
 def internal_ticket_create_route(
     body: InternalTicketCreateRequest,
     _auth: ServiceAuth,
-) -> dict:
+) -> dict[str, Any]:
     """Створити тікет підтримки від клієнта вітрини."""
     return service.create_ticket_internal(body)
 
 
-@app.get("/api/v1/internal/tickets/{external_user_id}", tags=["service-to-service"])
+@app.get(
+    "/api/v1/internal/tickets/{external_user_id}",
+    response_model=InternalTicketsListResponse,
+    tags=["service-to-service"],
+)
 def internal_tickets_list_route(
     external_user_id: Annotated[int, FastApiPath(gt=0)],
     _auth: ServiceAuth,
-) -> dict:
+) -> dict[str, Any]:
     """Повернути тікети конкретного клієнта вітрини."""
     return service.list_customer_tickets_internal(external_user_id)
 
@@ -340,56 +423,66 @@ def internal_tickets_list_route(
 @app.post(
     "/api/v1/internal/tickets/{ticket_id}/messages",
     status_code=201,
+    response_model=TicketMessageCreatedResponse,
     tags=["service-to-service"],
 )
 def internal_ticket_reply_route(
     ticket_id: Annotated[int, FastApiPath(gt=0)],
     body: InternalTicketReplyRequest,
     _auth: ServiceAuth,
-) -> dict:
+) -> dict[str, Any]:
     """Додати повідомлення клієнта в його власний тікет."""
     return service.add_customer_ticket_message_internal(ticket_id, body)
 
 
 @app.get(
     "/api/v1/internal/customers/{external_user_id}/notifications",
+    response_model=InternalNotificationsListResponse,
     tags=["service-to-service"],
 )
 def internal_notifications_route(
     external_user_id: Annotated[int, FastApiPath(gt=0)],
     _auth: ServiceAuth,
-) -> dict:
+) -> dict[str, Any]:
     """Повернути стрічку сповіщень клієнта з crm_communications."""
     return service.list_customer_notifications_internal(external_user_id)
 
 
-@app.get("/api/v1/crm/overview", tags=["crm"])
-def crm_overview_route(_operator: CurrentOperator) -> dict:
+@app.get("/api/v1/crm/overview", response_model=OverviewResponse, tags=["crm"])
+def crm_overview_route(_operator: CurrentOperator) -> dict[str, Any]:
     """Повернути KPI-дашборд CORPUS CRM для авторизованого оператора."""
     return service.get_crm_overview()
 
 
-@app.get("/api/v1/crm/customers", tags=["crm"])
+@app.get("/api/v1/crm/customers", response_model=CustomersListResponse, tags=["crm"])
 def crm_customers_route(
     _operator: CurrentOperator,
     q: Annotated[str, Query(max_length=120)] = "",
     tier: str | None = None,
     segment: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Повернути перелік клієнтів із LTV, сегментами та пошуком."""
     return {"customers": service.list_customers(q=q, tier=tier, segment=segment)}
 
 
-@app.get("/api/v1/crm/customers/{customer_id}", tags=["crm"])
+@app.get(
+    "/api/v1/crm/customers/{customer_id}",
+    response_model=Customer360Response,
+    tags=["crm"],
+)
 def crm_customer_360_route(
     customer_id: Annotated[int, FastApiPath(gt=0)],
     _operator: CurrentOperator,
-) -> dict:
+) -> dict[str, Any]:
     """Повернути 360°-картку клієнта з нотатками, тікетами й комунікаціями."""
     return service.get_customer_360(customer_id)
 
 
-@app.patch("/api/v1/crm/customers/{customer_id}", tags=["crm"])
+@app.patch(
+    "/api/v1/crm/customers/{customer_id}",
+    response_model=CustomerUpdateResponse,
+    tags=["crm"],
+)
 def crm_customer_update_route(
     customer_id: Annotated[int, FastApiPath(gt=0)],
     body: CustomerUpdateRequest,
@@ -397,62 +490,84 @@ def crm_customer_update_route(
         dict,
         Depends(require_any_permission("can_manage_deals", "can_manage_tickets")),
     ],
-) -> dict:
+) -> dict[str, Any]:
     """Оновити 3NF-теги, сегмент, B2B-прив'язку або VIP-рівень клієнта."""
     return service.update_customer(customer_id, body, operator=operator)
 
 
-@app.post("/api/v1/crm/customers/{customer_id}/notes", status_code=201, tags=["crm"])
+@app.post(
+    "/api/v1/crm/customers/{customer_id}/notes",
+    status_code=201,
+    response_model=CustomerNoteCreatedResponse,
+    tags=["crm"],
+)
 def crm_customer_note_route(
     customer_id: Annotated[int, FastApiPath(gt=0)],
     body: CustomerNoteCreateRequest,
     operator: Annotated[dict, Depends(require_permission("can_manage_tickets"))],
-) -> dict:
+) -> dict[str, Any]:
     """Додати нотатку оператора до картки клієнта."""
     return service.add_customer_note(customer_id, operator, body)
 
 
-@app.get("/api/v1/crm/tickets", tags=["crm"])
+@app.get("/api/v1/crm/tickets", response_model=TicketsListResponse, tags=["crm"])
 def crm_tickets_route(
     _operator: CurrentOperator,
     status: str | None = None,
     priority: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Повернути чергу тікетів підтримки."""
     return {"tickets": service.list_tickets_operator(status=status, priority=priority)}
 
 
-@app.patch("/api/v1/crm/tickets/{ticket_id}", tags=["crm"])
+@app.patch(
+    "/api/v1/crm/tickets/{ticket_id}",
+    response_model=TicketUpdateResponse,
+    tags=["crm"],
+)
 def crm_ticket_update_route(
     ticket_id: Annotated[int, FastApiPath(gt=0)],
     body: TicketUpdateRequest,
     operator: Annotated[dict, Depends(require_permission("can_manage_tickets"))],
-) -> dict:
+) -> dict[str, Any]:
     """Змінити статус, пріоритет або призначити тікет на оператора."""
     return service.update_ticket_operator(ticket_id, operator, body)
 
 
-@app.post("/api/v1/crm/tickets/{ticket_id}/messages", status_code=201, tags=["crm"])
+@app.post(
+    "/api/v1/crm/tickets/{ticket_id}/messages",
+    status_code=201,
+    response_model=OperatorTicketReplyResponse,
+    tags=["crm"],
+)
 def crm_ticket_reply_route(
     ticket_id: Annotated[int, FastApiPath(gt=0)],
     body: TicketMessageCreateRequest,
     operator: Annotated[dict, Depends(require_permission("can_manage_tickets"))],
-) -> dict:
+) -> dict[str, Any]:
     """Надіслати відповідь оператора клієнту в треді тікета."""
     return service.add_operator_ticket_message(ticket_id, operator, body.body)
 
 
-@app.get("/api/v1/crm/back-in-stock", tags=["crm"])
+@app.get(
+    "/api/v1/crm/back-in-stock",
+    response_model=BackInStockListResponse,
+    tags=["crm"],
+)
 def crm_bis_route(
     _operator: CurrentOperator,
     status: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Повернути перелік підписок Back-in-Stock по SKU."""
     return {"subscriptions": service.list_back_in_stock_operator(status=status)}
 
 
-@app.get("/api/v1/crm/communications", tags=["crm"])
-def crm_communications_route(_operator: CurrentOperator) -> dict:
+@app.get(
+    "/api/v1/crm/communications",
+    response_model=CommunicationsListResponse,
+    tags=["crm"],
+)
+def crm_communications_route(_operator: CurrentOperator) -> dict[str, Any]:
     """Повернути журнал надісланих повідомлень клієнтам."""
     return {"communications": service.list_communications_operator()}
 

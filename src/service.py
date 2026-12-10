@@ -1219,6 +1219,7 @@ def get_crm_overview() -> dict:
         "vip_ltv_threshold": money_float(crm_settings.vip_ltv_threshold),
         "vip_orders_threshold": crm_settings.vip_orders_threshold,
         "store_public_url": crm_settings.store_public_url,
+        "bank_public_url": crm_settings.bank_public_url,
     }
 
 

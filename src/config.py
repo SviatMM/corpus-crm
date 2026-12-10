@@ -27,6 +27,7 @@ class CrmSettings:
     webhook_secret: str
     store_webhook_url: str
     store_public_url: str
+    bank_public_url: str
     crm_public_url: str
     operator_session_ttl_seconds: int
     vip_ltv_threshold: Decimal
@@ -75,6 +76,9 @@ def load_crm_settings() -> CrmSettings:
             "http://api:8000/api/v1/webhooks/corpus-crm",
         ),
         store_public_url=os.getenv("STORE_PUBLIC_URL", "http://127.0.0.1:8000").rstrip(
+            "/"
+        ),
+        bank_public_url=os.getenv("BANK_PUBLIC_URL", "http://127.0.0.1:8101").rstrip(
             "/"
         ),
         crm_public_url=os.getenv("CRM_PUBLIC_URL", "http://127.0.0.1:8102").rstrip("/"),

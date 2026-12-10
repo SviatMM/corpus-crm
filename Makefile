@@ -5,7 +5,7 @@
 
 .DEFAULT_GOAL := help
 
-.PHONY: help dev migrate lint format test
+.PHONY: help dev migrate alembic-current alembic-stamp lint format test
 
 help: ## Показати список доступних команд corpus-crm
 	@echo "CORPUS CRM (v0.3.0) — доступні команди:"
@@ -19,6 +19,12 @@ dev: ## Запустити локальний FastAPI-сервер CORPUS CRM (:
 
 migrate: ## Застосувати схему crm_db (25 табл.), довідники й ролі crm_app / crm_readonly
 	PYTHONPATH=src uv run python -c "from pathlib import Path; from db import close_crm_pool, get_crm_connection, init_crm_db; init_crm_db(); sql_text = Path('src/roles.sql').read_text(encoding='utf-8'); conn_ctx = get_crm_connection(); conn = conn_ctx.__enter__(); conn.execute(sql_text); conn_ctx.__exit__(None, None, None); close_crm_pool(); print('OK: схему crm_db, довідники і ролі застосовано.')"
+
+alembic-current: ## Показати поточну ревізію Alembic у crm_db
+	uv run alembic current
+
+alembic-stamp: ## Зафіксувати поточну схему crm_db на ревізії 0001_baseline
+	uv run alembic stamp 0001_baseline
 
 lint: ## Перевірити стиль і форматування Python (ruff) та синтаксис JS (node --check)
 	uv run ruff check

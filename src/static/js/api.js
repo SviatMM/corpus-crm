@@ -1,4 +1,4 @@
-/* Тонкий HTTP-клієнт CORPUS CRM (:8102) із автодетекцією майбутніх маршрутів v0.3.0 */
+/* Тонкий HTTP-клієнт CORPUS CRM (:8102) */
 
 import { crmState, STORAGE_TOKEN_KEY } from "./state.js";
 
@@ -48,20 +48,10 @@ export async function apiRequest(
   return data;
 }
 
-/* Автоматично підхоплює REST-маршрути релізу v0.3.0; при 404 повертає live=false */
-export async function tryOptionalGet(path) {
-  try {
-    const data = await apiRequest(path);
-    return { live: true, data };
-  } catch (err) {
-    if (err?.status === 404 || err?.status === 405 || err?.status === 501) {
-      return { live: false, data: null };
-    }
-    throw err;
-  }
-}
-
 export const crmApi = {
+  health() {
+    return apiRequest("/api/v1/health", { auth: false });
+  },
   login(email, password) {
     return apiRequest("/api/v1/auth/login", {
       method: "POST",
