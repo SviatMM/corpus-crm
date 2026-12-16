@@ -84,6 +84,13 @@ const ICON_PATHS = {
     ["path", { d: "M6 14L14 6" }],
     ["path", { d: "M7.5 6H14v6.5" }],
   ],
+  "arrow-right": [
+    ["path", { d: "M4 10h12" }],
+    ["path", { d: "M11 5.5L16 10l-5 4.5" }],
+  ],
+  "chevron-down": [
+    ["path", { d: "M5 7.5l5 5 5-5" }],
+  ],
   search: [
     ["circle", { cx: "9", cy: "9", r: "5" }],
     ["path", { d: "M13 13l4 4" }],
@@ -92,6 +99,24 @@ const ICON_PATHS = {
     ["path", { d: "M8 4H4v12h4" }],
     ["path", { d: "M9 10h7" }],
     ["path", { d: "M13 7l3 3-3 3" }],
+  ],
+  lock: [
+    ["rect", { x: "4.5", y: "9", width: "11", height: "8" }],
+    ["path", { d: "M7 9V6.5a3 3 0 0 1 6 0V9" }],
+  ],
+  edit: [
+    ["path", { d: "M13.5 3.5l3 3-9.5 9.5H4v-3z" }],
+    ["path", { d: "M11.5 5.5l3 3" }],
+  ],
+  trash: [
+    ["path", { d: "M4 6h12" }],
+    ["path", { d: "M7.5 6V4h5v2" }],
+    ["path", { d: "M5.5 6l.8 10.5h7.4L14.5 6" }],
+    ["path", { d: "M8.5 9.2v4.6M11.5 9.2v4.6" }],
+  ],
+  plus: [
+    ["path", { d: "M10 4.5v11" }],
+    ["path", { d: "M4.5 10h11" }],
   ],
 };
 

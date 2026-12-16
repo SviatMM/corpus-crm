@@ -1,6 +1,6 @@
 /* Централізований стан автономного інтерфейсу CORPUS CRM */
 
-import { createIcon } from "./icons.js";
+import { createIcon } from "./icons.js?v=20261215b";
 
 export const STORAGE_TOKEN_KEY = "cc_operator_token";
 export const STORAGE_THEME_KEY = "corpus_crm_theme";
@@ -37,8 +37,9 @@ export const VIEW_META = {
     subtitle: "Журнал автоматичних і ручних листів / in-app сповіщень",
   },
   deals: {
-    title: "Воронка угод",
-    subtitle: "Канбан продажів · VIP Concierge, B2B Wholesale та Pre-Order",
+    title: "Воронки",
+    subtitle:
+      "Перемикач воронок · Продажі, Посилки (Замовлення) та Поставки / Погрузки",
   },
   companies: {
     title: "Компанії B2B",
@@ -95,8 +96,16 @@ export const crmState = {
   drawerTab: "orders",
 
   // Комерція й довідники
+  pipelineBoardMode: "sales",
   activePipelineCode: "vip_styling",
   selectedDealId: null,
+  parcelQuery: "",
+  parcelChannel: "",
+  supplyKindFilter: "",
+  supplyStatusFilter: "",
+  supplyDestFilter: "",
+  supplyQuery: "",
+  selectedShipmentId: null,
   companyQuery: "",
   taskFilter: "",
   catalogQuery: "",

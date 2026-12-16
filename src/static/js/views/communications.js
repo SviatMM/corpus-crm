@@ -1,8 +1,16 @@
 /* Екран Комунікацій: журнал листів та in-app сповіщень із фільтрами */
 
-import { crmApi } from "../api.js";
-import { el, formatDate } from "../dom.js";
-import { crmState } from "../state.js";
+import { crmApi } from "../api.js?v=20261215b";
+import {
+  commStatusPill,
+  el,
+  formatDate,
+  formatInlineCurrencyNodes,
+  labelChannel,
+  labelEventOrTemplate,
+  setChildren,
+} from "../dom.js?v=20261215b";
+import { crmState } from "../state.js?v=20261215b";
 
 export async function renderCommunicationsView(container, ctx) {
   const res = await crmApi.listCommunications();
@@ -32,7 +40,7 @@ export async function renderCommunicationsView(container, ctx) {
     className: "input",
     attrs: {
       type: "search",
-      placeholder: "Пошук за темою, текстом або клієнтом...",
+      placeholder: "Тема, текст або клієнт...",
       value: crmState.commQuery,
     },
     on: {
@@ -49,6 +57,7 @@ export async function renderCommunicationsView(container, ctx) {
     "select",
     {
       className: "select",
+      attrs: { "aria-label": "Фільтр каналу комунікацій" },
       on: {
         change: () => {
           crmState.commChannel = channelSel.value;
@@ -58,7 +67,7 @@ export async function renderCommunicationsView(container, ctx) {
     },
     ["", "email", "in_app", "sms", "telegram"].map((ch) =>
       el("option", {
-        text: ch || "Усі канали",
+        text: ch ? labelChannel(ch) : "Усі канали",
         attrs: { value: ch, selected: crmState.commChannel === ch },
       }),
     ),
@@ -68,6 +77,7 @@ export async function renderCommunicationsView(container, ctx) {
     "select",
     {
       className: "select",
+      attrs: { "aria-label": "Фільтр шаблону" },
       on: {
         change: () => {
           crmState.commTemplate = tplSel.value;
@@ -77,7 +87,7 @@ export async function renderCommunicationsView(container, ctx) {
     },
     ["", ...uniqueTemplates].map((tpl) =>
       el("option", {
-        text: tpl || "Усі шаблони",
+        text: tpl ? labelEventOrTemplate(tpl) : "Усі шаблони",
         attrs: { value: tpl, selected: crmState.commTemplate === tpl },
       }),
     ),
@@ -102,7 +112,8 @@ export async function renderCommunicationsView(container, ctx) {
   ]);
 
   if (!items.length) {
-    container.replaceChildren(
+    setChildren(
+      container,
       el("div", { className: "panel" }, [
         toolbar,
         el("div", {
@@ -130,37 +141,30 @@ export async function renderCommunicationsView(container, ctx) {
         {},
         items.map((m) =>
           el("tr", {}, [
-            el("td", { className: "muted tabular", text: formatDate(m.created_at) }),
+            el("td", { className: "muted tabular nowrap", text: formatDate(m.created_at) }),
             el("td", {}, [
               el("strong", { text: m.customer_name }),
               el("div", { className: "muted", text: m.customer_email }),
             ]),
             el("td", {}, [
               el("div", { className: "badge-row" }, [
-                el("span", { className: "pill", text: m.channel }),
-                el("span", { className: "pill pill--info", text: m.template_key }),
+                el("span", { className: "pill", text: labelChannel(m.channel) }),
+                el("span", {
+                  className: "pill pill--info",
+                  text: labelEventOrTemplate(m.template_key),
+                }),
               ]),
             ]),
             el("td", {}, [
-              el("strong", { text: m.subject }),
-              el("div", { className: "muted", text: m.body }),
+              el("strong", {}, formatInlineCurrencyNodes(m.subject)),
+              el("div", { className: "muted" }, formatInlineCurrencyNodes(m.body)),
             ]),
-            el("td", {}, [
-              el("span", {
-                className:
-                  m.status === "sent"
-                    ? "pill pill--ok"
-                    : m.status === "failed"
-                      ? "pill pill--danger"
-                      : "pill pill--warn",
-                text: m.status,
-              }),
-            ]),
+            el("td", {}, [commStatusPill(m.status)]),
           ]),
         ),
       ),
     ]),
   ]);
 
-  container.replaceChildren(el("div", { className: "panel" }, [toolbar, table]));
+  setChildren(container, el("div", { className: "panel" }, [toolbar, table]));
 }

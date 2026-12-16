@@ -1,27 +1,39 @@
 /* Екран Замовлення (Read-Only): CQRS-проєкція crm_orders із фільтрами й 360° переходом */
 
-import { crmApi } from "../api.js";
+import { crmApi } from "../api.js?v=20261215b";
 import {
   el,
   formatDate,
   formatMoney,
-  orderStatusPill,
-  paymentStatusPill,
+  labelChannel,
+  labelOrderStatus,
+  openCrmModal,
+  orderAndPaymentPills,
+  setChildren,
   tierPill,
-} from "../dom.js";
-import { createIcon } from "../icons.js";
-import { crmState } from "../state.js";
+} from "../dom.js?v=20261215b";
+import { createIcon } from "../icons.js?v=20261215b";
+import { crmState } from "../state.js?v=20261215b";
 
-function summarizeOrderItems(items) {
-  if (!Array.isArray(items) || !items.length) return "—";
-  const first = items[0];
-  const label =
-    first.product_name || first.name || first.sku || `Позиція #1`;
-  const qty = Number(first.quantity || 1);
-  if (items.length === 1) {
-    return `${label}${qty > 1 ? ` × ${qty}` : ""}`;
+function renderOrderItemsSummary(items) {
+  if (!Array.isArray(items) || !items.length) {
+    return el("span", { className: "muted", text: "—" });
   }
-  return `${label} (+ ще ${items.length - 1})`;
+  const first = items[0];
+  const label = first.product_name || first.name || first.sku || "Позиція #1";
+  const qty = Number(first.quantity || 1);
+  return el("span", { className: "muted" }, [
+    el("span", { text: label }),
+    qty > 1 || items.length === 1
+      ? el("span", {
+          className: "nowrap tabular",
+          text: qty > 1 ? `\u00a0×\u00a0${qty}` : "",
+        })
+      : null,
+    items.length > 1
+      ? el("span", { className: "nowrap", text: ` (+ ще ${items.length - 1})` })
+      : null,
+  ]);
 }
 
 export async function renderOrdersView(container, ctx) {
@@ -39,7 +51,7 @@ export async function renderOrdersView(container, ctx) {
     className: "input",
     attrs: {
       type: "search",
-      placeholder: "Пошук за #ID, email, клієнтом або ТТН...",
+      placeholder: "Пошук: #ID, клієнт, ТТН...",
       value: crmState.orderQuery,
     },
     on: {
@@ -57,6 +69,7 @@ export async function renderOrdersView(container, ctx) {
     "select",
     {
       className: "select",
+      attrs: { "aria-label": "Фільтр статусу замовлень" },
       on: {
         change: () => {
           crmState.orderStatus = statusSel.value;
@@ -67,14 +80,9 @@ export async function renderOrdersView(container, ctx) {
     },
     [
       ["", "Усі статуси"],
-      ["pending", "pending"],
-      ["paid", "paid"],
-      ["packing", "packing"],
-      ["shipped", "shipped"],
-      ["delivered", "delivered"],
-      ["cancelled", "cancelled"],
-      ["refunded", "refunded"],
-      ["expired", "expired"],
+      ...["pending", "paid", "packing", "shipped", "delivered", "cancelled", "refunded", "expired"].map(
+        (st) => [st, labelOrderStatus(st)],
+      ),
     ].map(([val, label]) =>
       el("option", {
         text: label,
@@ -87,6 +95,7 @@ export async function renderOrdersView(container, ctx) {
     "select",
     {
       className: "select",
+      attrs: { "aria-label": "Фільтр каналу замовлень" },
       on: {
         change: () => {
           crmState.orderChannel = channelSel.value;
@@ -97,12 +106,10 @@ export async function renderOrdersView(container, ctx) {
     },
     [
       ["", "Усі канали"],
-      ["web", "web"],
-      ["pos", "pos"],
-      ["phone", "phone"],
-      ["storefront", "storefront"],
-      ["showroom", "showroom"],
-      ["b2b", "b2b"],
+      ...["web", "pos", "phone", "storefront", "showroom", "b2b"].map((ch) => [
+        ch,
+        labelChannel(ch),
+      ]),
     ].map(([val, label]) =>
       el("option", {
         text: label,
@@ -149,13 +156,13 @@ export async function renderOrdersView(container, ctx) {
     searchInput,
     statusSel,
     channelSel,
-    searchBtn,
-    resetBtn,
+    el("div", { className: "toolbar__actions" }, [searchBtn, resetBtn]),
     summaryPill,
   ]);
 
   if (!orders.length) {
-    container.replaceChildren(
+    setChildren(
+      container,
       el("div", { className: "panel" }, [
         toolbar,
         el("div", { className: "empty-state" }, [
@@ -174,7 +181,7 @@ export async function renderOrdersView(container, ctx) {
     {},
     orders.map((ord) => {
       const custNode = ord.customer_id
-        ? el("div", {}, [
+        ? el("div", { className: "customer-cell__meta" }, [
             el("div", { className: "badge-row" }, [
               el("button", {
                 className: "link-btn",
@@ -184,47 +191,74 @@ export async function renderOrdersView(container, ctx) {
               }),
               ord.customer_tier === "vip" ? tierPill("vip") : null,
             ]),
-            el("div", { className: "muted", text: ord.customer_email || "—" }),
+            el("div", {
+              className: "muted customer-cell__sub",
+              text: ord.customer_email || "—",
+              attrs: { title: ord.customer_email || "" },
+            }),
           ])
         : el("div", {}, [
             el("span", { text: ord.customer_email || "Гість / Не прив'язано" }),
           ]);
 
-      return el("tr", {}, [
-        el("td", { className: "mono", text: `#${ord.external_order_id}` }),
-        el("td", {}, [custNode]),
-        el("td", {
-          className: "muted",
-          text: summarizeOrderItems(ord.items_summary),
-        }),
-        el("td", {}, [el("span", { className: "pill", text: ord.channel })]),
-        el("td", {}, [
-          el("div", { className: "badge-row" }, [
-            orderStatusPill(ord.status),
-            paymentStatusPill(ord.payment_status),
+      return el(
+        "tr",
+        {
+          className: "data-table__row--clickable",
+          attrs: {
+            tabindex: "0",
+            "aria-label": `Відкрити деталі замовлення #${ord.external_order_id}`,
+          },
+          on: {
+            click: (e) => {
+              if (e.target.closest("button, a, input, select, textarea, label")) return;
+              ctx.openOrderDetail(ord.external_order_id);
+            },
+            keydown: (e) => {
+              if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) {
+                e.preventDefault();
+                ctx.openOrderDetail(ord.external_order_id);
+              }
+            },
+          },
+        },
+        [
+          el("td", { className: "mono nowrap" }, [
+            el("button", {
+              className: "link-btn mono",
+              text: `#${ord.external_order_id}`,
+              attrs: { type: "button" },
+              on: { click: () => ctx.openOrderDetail(ord.external_order_id) },
+            }),
           ]),
-        ]),
-        el("td", {
-          className: "mono muted",
-          text: ord.tracking_number || "—",
-        }),
-        el("td", {
-          className: "num-col",
-          text: formatMoney(ord.total),
-        }),
-        el("td", {
-          className: "muted tabular",
-          text: formatDate(ord.ordered_at),
-        }),
-      ]);
+          el("td", {}, [custNode]),
+          el("td", {}, [renderOrderItemsSummary(ord.items_summary)]),
+          el("td", {}, [el("span", { className: "pill", text: labelChannel(ord.channel) })]),
+          el("td", {}, [
+            el("div", { className: "badge-row" }, orderAndPaymentPills(ord.status, ord.payment_status)),
+          ]),
+          el("td", {
+            className: "mono muted nowrap",
+            text: ord.tracking_number || "—",
+          }),
+          el("td", {
+            className: "num-col money",
+            text: formatMoney(ord.total),
+          }),
+          el("td", {
+            className: "muted tabular nowrap",
+            text: formatDate(ord.ordered_at),
+          }),
+        ],
+      );
     }),
   );
 
   const table = el("div", { className: "table-wrap" }, [
-    el("table", { className: "data-table" }, [
+    el("table", { className: "data-table data-table--compact" }, [
       el("thead", {}, [
         el("tr", {}, [
-          el("th", { text: "Замовлення" }),
+          el("th", { text: "Зам." }),
           el("th", { text: "Клієнт (360°)" }),
           el("th", { text: "Позиції" }),
           el("th", { text: "Канал" }),
@@ -277,7 +311,212 @@ export async function renderOrdersView(container, ctx) {
         ])
       : null;
 
-  container.replaceChildren(
+  setChildren(
+    container,
     el("div", { className: "panel" }, [toolbar, table, pagination]),
   );
+}
+
+export async function openOrderDetailModal(storeOrderId, ctx) {
+  const modal = openCrmModal({
+    eyebrow: "ЗАМОВЛЕННЯ · READ-ONLY CQRS",
+    title: `Замовлення #${storeOrderId}`,
+    size: "lg",
+    body: el("p", { className: "muted", text: "Завантаження деталей замовлення..." }),
+    footer: [
+      el("span", { className: "toolbar__spacer" }),
+      el("button", {
+        className: "btn btn--outline btn--sm",
+        text: "Закрити",
+        attrs: { type: "button" },
+        on: { click: () => modal.close() },
+      }),
+    ],
+  });
+
+  try {
+    const res = await crmApi.getOrder(storeOrderId);
+    const ord = res.order;
+    const items = Array.isArray(ord.items_summary) ? ord.items_summary : [];
+
+    modal.setTitle(`Замовлення #${ord.external_order_id}`);
+    modal.setBadges([
+      ...orderAndPaymentPills(ord.status, ord.payment_status),
+      el("span", { className: "pill", text: labelChannel(ord.channel) }),
+      ord.customer_tier === "vip" ? tierPill("vip") : null,
+    ]);
+
+    const customerContactLine = [ord.customer_email, ord.customer_phone, ord.customer_city]
+      .filter(Boolean)
+      .join(" · ");
+
+    const metaGrid = el("div", { className: "order-modal__meta-grid" }, [
+      el("div", { className: "order-modal__meta-cell" }, [
+        el("span", { className: "order-modal__meta-label", text: "Дата оформлення" }),
+        el("span", {
+          className: "order-modal__meta-value tabular",
+          text: formatDate(ord.ordered_at),
+        }),
+      ]),
+      el("div", { className: "order-modal__meta-cell" }, [
+        el("span", { className: "order-modal__meta-label", text: "ТТН / Відправлення" }),
+        el("span", {
+          className: "order-modal__meta-value mono",
+          text: ord.tracking_number || "Не присвоєно",
+        }),
+      ]),
+      el("div", { className: "order-modal__meta-cell" }, [
+        el("span", { className: "order-modal__meta-label", text: "Логістика / Локація" }),
+        el("span", {
+          className: "order-modal__meta-value",
+          text: ord.fulfillment_label || labelChannel(ord.channel),
+        }),
+      ]),
+      el("div", { className: "order-modal__meta-cell" }, [
+        el("span", { className: "order-modal__meta-label", text: "Клієнт" }),
+        el("span", {
+          className: "order-modal__meta-value",
+          text: ord.customer_name || ord.customer_email || "Гість / Не прив'язано",
+        }),
+        customerContactLine
+          ? el("span", {
+              className: "order-modal__meta-sub muted",
+              text: customerContactLine,
+              attrs: { title: customerContactLine },
+            })
+          : null,
+      ]),
+    ]);
+
+    let computedUnits = 0;
+    const itemsSection = items.length
+      ? el("div", { className: "table-wrap" }, [
+          el("table", { className: "data-table data-table--compact" }, [
+            el("thead", {}, [
+              el("tr", {}, [
+                el("th", { text: "Товар" }),
+                el("th", { text: "SKU / Розмір" }),
+                el("th", { className: "num-col", text: "К-сть" }),
+                el("th", { className: "num-col", text: "Ціна" }),
+                el("th", { className: "num-col", text: "Сума" }),
+              ]),
+            ]),
+            el(
+              "tbody",
+              {},
+              items.map((item, idx) => {
+                const qty = Math.max(1, Number(item.quantity || 1));
+                computedUnits += qty;
+                const rawUnitPrice = item.unit_price ?? item.price;
+                const parsedUnit =
+                  rawUnitPrice !== undefined && rawUnitPrice !== null && rawUnitPrice !== ""
+                    ? Number(rawUnitPrice)
+                    : null;
+                const hasPrice = parsedUnit !== null && Number.isFinite(parsedUnit);
+                const rawLine = item.line_total ?? item.subtotal;
+                const parsedLine =
+                  rawLine !== undefined && rawLine !== null && rawLine !== ""
+                    ? Number(rawLine)
+                    : hasPrice
+                      ? parsedUnit * qty
+                      : null;
+                const skuSize = [item.sku, item.size].filter(Boolean).join(" · ") || "—";
+
+                return el("tr", {}, [
+                  el("td", {}, [
+                    el("strong", {
+                      text: item.product_name || item.name || item.sku || `Позиція #${idx + 1}`,
+                    }),
+                    item.color
+                      ? el("div", { className: "muted", text: item.color })
+                      : null,
+                  ]),
+                  el("td", { className: "mono nowrap", text: skuSize }),
+                  el("td", {
+                    className: "num-col tabular",
+                    text: `${qty}\u00a0шт.`,
+                  }),
+                  el("td", {
+                    className: "num-col money",
+                    text: hasPrice ? formatMoney(parsedUnit) : "—",
+                  }),
+                  el("td", {
+                    className: "num-col money",
+                    text:
+                      parsedLine !== null && Number.isFinite(parsedLine)
+                        ? formatMoney(parsedLine)
+                        : "—",
+                  }),
+                ]);
+              }),
+            ),
+          ]),
+        ])
+      : el("div", { className: "empty-state" }, [
+          createIcon("orders", { size: 18 }),
+          el("span", { text: "Деталізація товарних позицій для цього замовлення відсутня." }),
+        ]);
+
+    const itemsCount = Number(ord.items_count ?? items.length);
+    const totalUnits = Number(ord.total_units ?? computedUnits);
+    const summaryStrip = el("div", { className: "order-modal__summary" }, [
+      el("span", {
+        className: "muted tabular",
+        text: `Позицій: ${itemsCount} · Одиниць: ${totalUnits}\u00a0шт.`,
+      }),
+      el("div", { className: "order-modal__total-group" }, [
+        el("span", { className: "order-modal__total-label", text: "Разом" }),
+        el("strong", {
+          className: "order-modal__total money",
+          text: formatMoney(ord.total),
+        }),
+      ]),
+    ]);
+
+    modal.setBody(
+      el("div", { className: "form-stack" }, [
+        metaGrid,
+        el("h3", { className: "section-heading", text: `Склад замовлення (${itemsCount})` }),
+        itemsSection,
+        summaryStrip,
+      ]),
+    );
+
+    const footerActions = [];
+    if (ord.customer_id) {
+      footerActions.push(
+        el(
+          "button",
+          {
+            className: "btn btn--primary btn--sm",
+            attrs: { type: "button" },
+            on: {
+              click: () => {
+                modal.close();
+                ctx.openCustomer360(ord.customer_id);
+              },
+            },
+          },
+          [createIcon("customers", { size: 14 }), "Відкрити клієнта 360°"],
+        ),
+      );
+    }
+    footerActions.push(
+      el("span", { className: "toolbar__spacer" }),
+      el("button", {
+        className: "btn btn--outline btn--sm",
+        text: "Закрити",
+        attrs: { type: "button" },
+        on: { click: () => modal.close() },
+      }),
+    );
+    modal.setFooter(footerActions);
+  } catch (err) {
+    modal.setBody(
+      el("div", {
+        className: "alert-error",
+        text: err.message || "Не вдалося завантажити деталі замовлення",
+      }),
+    );
+  }
 }

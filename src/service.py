@@ -29,6 +29,7 @@ from schemas import (
     InternalTicketCreateRequest,
     InternalTicketReplyRequest,
     OrdersBackfillSyncRequest,
+    SupplyBackfillSyncRequest,
     TicketUpdateRequest,
 )
 
@@ -40,6 +41,106 @@ _ORDER_STATE_SOURCE = "corpus_crm_order_state"
 _MAX_FAILED_LOGIN_ATTEMPTS = 5
 _FAST_WEBHOOK_TIMEOUT_SECONDS = 3.0
 _VIP_CONCIERGE_DEAL_THRESHOLD = Decimal("15000.00")
+_SUPPLY_PROJECTION_EVENTS = frozenset(
+    {
+        "supply.created",
+        "supply.status_updated",
+        "supply.received",
+        "stock.transfer_created",
+        "stock.transfer_updated",
+        "stock.transferred",
+    }
+)
+
+
+def _upsert_supply_shipment_in_tx(
+    cur,
+    *,
+    shipment_kind: str,
+    external_id: int,
+    reference_code: str,
+    status: str,
+    origin_name: str,
+    origin_country: str = "",
+    destination_name: str,
+    destination_city: str = "",
+    total_units: int = 0,
+    total_cost_usd: Decimal = Decimal("0.00"),
+    currency: str = "USD",
+    notes: str = "",
+    created_by_name: str = "",
+    items_summary: list[dict] | None = None,
+    ordered_at: datetime | None = None,
+    expected_arrival_at: datetime | None = None,
+    received_at: datetime | None = None,
+) -> None:
+    """Ідемпотентно оновити Read-Only проєкцію crm_supply_shipments у транзакції."""
+    cur.execute(
+        """
+        INSERT INTO crm_supply_shipments (
+            shipment_kind, external_id, reference_code, status,
+            origin_name, origin_country, destination_name, destination_city,
+            total_units, total_cost_usd, currency, notes, created_by_name,
+            items_summary, ordered_at, expected_arrival_at, received_at, updated_at
+        )
+        VALUES (
+            %s, %s, %s, %s,
+            %s, %s, %s, %s,
+            %s, %s, %s, %s, %s,
+            %s::jsonb, COALESCE(%s, now()), %s, %s, now()
+        )
+        ON CONFLICT (shipment_kind, external_id) DO UPDATE SET
+            reference_code = EXCLUDED.reference_code,
+            status = EXCLUDED.status,
+            origin_name = EXCLUDED.origin_name,
+            origin_country = EXCLUDED.origin_country,
+            destination_name = EXCLUDED.destination_name,
+            destination_city = EXCLUDED.destination_city,
+            total_units = EXCLUDED.total_units,
+            total_cost_usd = EXCLUDED.total_cost_usd,
+            currency = EXCLUDED.currency,
+            notes = EXCLUDED.notes,
+            created_by_name = CASE
+                WHEN EXCLUDED.created_by_name <> '' THEN EXCLUDED.created_by_name
+                ELSE crm_supply_shipments.created_by_name
+            END,
+            items_summary = CASE
+                WHEN jsonb_array_length(EXCLUDED.items_summary) > 0
+                    THEN EXCLUDED.items_summary
+                ELSE crm_supply_shipments.items_summary
+            END,
+            expected_arrival_at = COALESCE(
+                EXCLUDED.expected_arrival_at,
+                crm_supply_shipments.expected_arrival_at
+            ),
+            received_at = COALESCE(
+                EXCLUDED.received_at,
+                crm_supply_shipments.received_at
+            ),
+            updated_at = now()
+        """,
+        (
+            shipment_kind,
+            external_id,
+            reference_code,
+            status,
+            origin_name,
+            origin_country,
+            destination_name,
+            destination_city,
+            max(0, int(total_units)),
+            total_cost_usd.quantize(_TWO_DP, rounding=ROUND_HALF_UP),
+            currency if currency in ("USD", "EUR", "UAH") else "USD",
+            notes[:500],
+            created_by_name[:200],
+            json.dumps(items_summary or [], ensure_ascii=False),
+            ordered_at,
+            expected_arrival_at,
+            received_at,
+        ),
+    )
+
+
 _ORDER_PROJECTION_EVENTS = frozenset(
     {
         "order.created",
@@ -1145,7 +1246,81 @@ def ingest_outbox_event(event: dict) -> dict:
                 "event_id": parsed_event_id,
             }
 
-        # 3. Обробляємо поповнення складу -> автоматичні сповіщення Back-in-Stock
+        # 3. Оновлюємо Read-Only проєкцію поставок/погрузок crm_supply_shipments
+        if event_type in _SUPPLY_PROJECTION_EVENTS:
+            raw_kind = str(payload.get("shipment_kind") or "").strip()
+            if not raw_kind:
+                raw_kind = (
+                    "purchase_order"
+                    if event_type.startswith("supply.")
+                    else "stock_transfer"
+                )
+            raw_ext_id = payload.get("external_id") or event.get("aggregate_id")
+            if raw_ext_id is not None and int(raw_ext_id) > 0:
+                ext_id_int = int(raw_ext_id)
+                ref_prefix = "PO" if raw_kind == "purchase_order" else "TR"
+                ref_code = str(
+                    payload.get("reference_code") or f"{ref_prefix}-{ext_id_int:04d}"
+                )
+                raw_status = str(
+                    payload.get("status")
+                    or (
+                        "received"
+                        if event_type in ("supply.received", "stock.transferred")
+                        else "ordered"
+                    )
+                )
+                origin_name = str(
+                    payload.get("origin_name")
+                    or payload.get("supplier")
+                    or payload.get("from")
+                    or "Центральний склад"
+                )
+                destination_name = str(
+                    payload.get("destination_name")
+                    or payload.get("to")
+                    or "WH-KYIV-HUB"
+                )
+                raw_cost = payload.get("total_cost_usd") or "0.00"
+                try:
+                    parsed_cost = Decimal(str(raw_cost))
+                except (InvalidOperation, ValueError):
+                    parsed_cost = Decimal("0.00")
+                items_list = payload.get("items_summary")
+                if not isinstance(items_list, list):
+                    sku_val = payload.get("sku")
+                    qty_val = int(payload.get("quantity") or 0)
+                    items_list = (
+                        [{"sku": str(sku_val), "quantity": qty_val}] if sku_val else []
+                    )
+                _upsert_supply_shipment_in_tx(
+                    cur,
+                    shipment_kind=raw_kind,
+                    external_id=ext_id_int,
+                    reference_code=ref_code,
+                    status=raw_status,
+                    origin_name=origin_name,
+                    origin_country=str(
+                        payload.get("origin_country") or payload.get("country") or ""
+                    ),
+                    destination_name=destination_name,
+                    destination_city=str(payload.get("destination_city") or ""),
+                    total_units=int(
+                        payload.get("total_units") or payload.get("quantity") or 0
+                    ),
+                    total_cost_usd=max(Decimal("0.00"), parsed_cost),
+                    currency=str(payload.get("currency") or "USD"),
+                    notes=str(payload.get("notes") or ""),
+                    created_by_name=str(payload.get("created_by_name") or ""),
+                    items_summary=items_list,
+                    ordered_at=_parse_optional_timestamp(payload.get("ordered_at")),
+                    expected_arrival_at=_parse_optional_timestamp(
+                        payload.get("expected_arrival_at")
+                    ),
+                    received_at=_parse_optional_timestamp(payload.get("received_at")),
+                )
+
+        # 3b. Обробляємо поповнення складу -> автоматичні сповіщення Back-in-Stock
         if event_type in ("supply.received", "stock.transferred"):
             target_variant_id = variant_meta.get("variant_id")
             target_sku = str(
@@ -1731,6 +1906,150 @@ def sync_backfill_orders(req: OrdersBackfillSyncRequest) -> dict:
     }
 
 
+def sync_backfill_supply(req: SupplyBackfillSyncRequest) -> dict:
+    """Ідемпотентно синхронізувати поставки та погрузки store_db у CRM."""
+    synced = 0
+    with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
+        for item in req.shipments:
+            _upsert_supply_shipment_in_tx(
+                cur,
+                shipment_kind=item.shipment_kind,
+                external_id=item.external_id,
+                reference_code=item.reference_code,
+                status=item.status,
+                origin_name=item.origin_name,
+                origin_country=item.origin_country,
+                destination_name=item.destination_name,
+                destination_city=item.destination_city,
+                total_units=item.total_units,
+                total_cost_usd=item.total_cost_usd,
+                currency=item.currency,
+                notes=item.notes,
+                created_by_name=item.created_by_name,
+                items_summary=item.items_summary,
+                ordered_at=item.ordered_at,
+                expected_arrival_at=item.expected_arrival_at,
+                received_at=item.received_at,
+            )
+            synced += 1
+
+    return {
+        "ok": True,
+        "synced_shipments": synced,
+    }
+
+
+def _serialize_supply_shipment(row: dict) -> dict:
+    """Серіалізувати рядок crm_supply_shipments у чистий JSON-словник."""
+    items = row.get("items_summary") or []
+    return {
+        "id": int(row["id"]),
+        "shipment_kind": row["shipment_kind"],
+        "external_id": int(row["external_id"]),
+        "reference_code": row["reference_code"],
+        "status": row["status"],
+        "origin_name": row["origin_name"],
+        "origin_country": row["origin_country"],
+        "destination_name": row["destination_name"],
+        "destination_city": row["destination_city"],
+        "total_units": int(row["total_units"]),
+        "total_cost_usd": money_float(row["total_cost_usd"]),
+        "currency": row["currency"],
+        "notes": row["notes"],
+        "created_by_name": row["created_by_name"],
+        "items_summary": items,
+        "items_count": len(items) if isinstance(items, list) else 0,
+        "ordered_at": row["ordered_at"].isoformat() if row["ordered_at"] else None,
+        "expected_arrival_at": (
+            row["expected_arrival_at"].isoformat()
+            if row["expected_arrival_at"]
+            else None
+        ),
+        "received_at": row["received_at"].isoformat() if row["received_at"] else None,
+        "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
+    }
+
+
+def list_supply_shipments(
+    *,
+    kind: str | None = None,
+    status: str | None = None,
+    q: str = "",
+    limit: int = 100,
+    offset: int = 0,
+) -> dict:
+    """Повернути Read-Only список поставок і погрузок для воронки CRM."""
+    conditions: list[str] = ["TRUE"]
+    params: list[object] = []
+
+    if kind and kind in ("purchase_order", "stock_transfer"):
+        conditions.append("shipment_kind = %s")
+        params.append(kind)
+    if status and status.strip():
+        conditions.append("status = %s")
+        params.append(status.strip().lower())
+    clean_q = q.strip()
+    if clean_q:
+        like = f"%{escape_ilike(clean_q)}%"
+        conditions.append(
+            "(reference_code ILIKE %s OR origin_name ILIKE %s "
+            "OR destination_name ILIKE %s OR destination_city ILIKE %s "
+            "OR items_summary::text ILIKE %s)"
+        )
+        params.extend([like, like, like, like, like])
+
+    where_sql = " AND ".join(conditions)
+    with get_crm_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            f"SELECT COUNT(*) AS cnt FROM crm_supply_shipments WHERE {where_sql}",
+            tuple(params),
+        )
+        count_row = cur.fetchone()
+        total = int(count_row["cnt"]) if count_row else 0
+
+        cur.execute(
+            f"""
+            SELECT id, shipment_kind, external_id, reference_code, status,
+                   origin_name, origin_country, destination_name, destination_city,
+                   total_units, total_cost_usd, currency, notes, created_by_name,
+                   items_summary, ordered_at, expected_arrival_at,
+                   received_at, updated_at
+            FROM crm_supply_shipments
+            WHERE {where_sql}
+            ORDER BY ordered_at DESC, id DESC
+            LIMIT %s OFFSET %s
+            """,
+            (*params, limit, offset),
+        )
+        shipments = [_serialize_supply_shipment(r) for r in cur.fetchall()]
+
+    return {
+        "shipments": shipments,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+def get_supply_shipment_detail(shipment_id: int) -> dict:
+    """Повернути повну картку однієї поставки або погрузки з crm_supply_shipments."""
+    with get_crm_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, shipment_kind, external_id, reference_code, status,
+                   origin_name, origin_country, destination_name, destination_city,
+                   total_units, total_cost_usd, currency, notes, created_by_name,
+                   items_summary, ordered_at, expected_arrival_at,
+                   received_at, updated_at
+            FROM crm_supply_shipments
+            WHERE id = %s
+            """,
+            (shipment_id,),
+        )
+        row = require_row(cur.fetchone(), "Поставку або погрузку не знайдено")
+    return {"shipment": _serialize_supply_shipment(row)}
+
+
 def list_crm_orders(
     *,
     q: str = "",
@@ -1815,6 +2134,80 @@ def list_crm_orders(
         orders = [_format_crm_order_row(row) for row in cur.fetchall()]
 
     return {"orders": orders, "total": total}
+
+
+_LOCATION_FULFILLMENT_LABELS: tuple[tuple[str, str], ...] = (
+    ("ST-KYIV", "Самовивіз · Простір Київ (ST-KYIV)"),
+    ("ST-LVIV", "Самовивіз · Простір Львів (ST-LVIV)"),
+    ("ST-ODESA", "Самовивіз · Простір Одеса (ST-ODESA)"),
+    ("ST-KHARKIV", "Самовивіз · Простір Харків (ST-KHARKIV)"),
+    ("WH-KYIV-HUB", "Центральний склад (WH-KYIV-HUB)"),
+)
+
+
+def _derive_order_fulfillment_label(channel: str, tracking_number: str | None) -> str:
+    """Визначити зрозумілий тип виконання/локації замовлення за каналом і ТТН."""
+    # 1. Перевіряємо код локації в номері відправлення або чека POS
+    upper_tracking = (tracking_number or "").upper()
+    for code, label in _LOCATION_FULFILLMENT_LABELS:
+        if code in upper_tracking:
+            return label
+
+    # 2. Якщо локацію не вказано в ТТН — визначаємо фулфілмент за каналом продажу
+    if channel == "pos":
+        return "Роздрібний простір (POS)"
+    if channel == "showroom":
+        return "Персональний шоурум"
+    if channel == "b2b":
+        return "B2B-відвантаження (WH-KYIV-HUB)"
+    return "Доставка · Центральний склад (WH-KYIV-HUB)"
+
+
+def get_crm_order_detail(store_order_id: int) -> dict:
+    """Повернути детальну Read-Only картку одного замовлення з crm_orders."""
+    # 1. Шукаємо замовлення за external_order_id разом із контактами клієнта
+    with get_crm_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT o.id, o.external_order_id, o.customer_id,
+                   c.full_name AS customer_name,
+                   COALESCE(NULLIF(o.customer_email, ''), c.email, '')
+                       AS customer_email,
+                   c.tier AS customer_tier,
+                   c.phone AS customer_phone,
+                   c.city AS customer_city,
+                   o.status, o.payment_status, o.channel, o.total,
+                   o.tracking_number, o.items_summary,
+                   o.ordered_at, o.updated_at
+            FROM crm_orders o
+            LEFT JOIN crm_customers c ON c.id = o.customer_id
+            WHERE o.external_order_id = %s
+            """,
+            (store_order_id,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            raise CrmError(f"Замовлення #{store_order_id} не знайдено", 404)
+
+    # 2. Формуємо повну відповідь із підсумками товарних позицій і фулфілментом
+    formatted = _format_crm_order_row(row)
+    items = formatted["items_summary"]
+    total_units = 0
+    for item in items:
+        if isinstance(item, dict):
+            raw_qty = item.get("quantity")
+            qty = int(raw_qty) if isinstance(raw_qty, int) and raw_qty > 0 else 1
+            total_units += qty
+
+    formatted["customer_phone"] = row.get("customer_phone")
+    formatted["customer_city"] = row.get("customer_city") or None
+    formatted["fulfillment_label"] = _derive_order_fulfillment_label(
+        formatted["channel"],
+        formatted["tracking_number"],
+    )
+    formatted["items_count"] = len(items)
+    formatted["total_units"] = total_units
+    return {"order": formatted}
 
 
 def get_crm_overview() -> dict:
@@ -2505,20 +2898,38 @@ def unsubscribe_back_in_stock_internal(external_user_id: int, variant_id: int) -
     return {"subscribed": False, "variant_id": variant_id, "variant_ids": variant_ids}
 
 
-def _attach_ticket_messages(cur, tickets: list[dict]) -> list[dict]:
-    """Пакетно приєднати повідомлення до списку тікетів (без N+1)."""
+def _attach_ticket_messages(
+    cur,
+    tickets: list[dict],
+    *,
+    include_internal: bool = False,
+) -> list[dict]:
+    """Пакетно приєднати повідомлення до списку тікетів (без N+1 і витоку нотаток)."""
     if not tickets:
         return []
     ticket_ids = [t["id"] for t in tickets]
-    cur.execute(
-        """
-        SELECT id, ticket_id, sender_type, sender_name, body, created_at
-        FROM crm_ticket_messages
-        WHERE ticket_id = ANY(%s)
-        ORDER BY created_at ASC, id ASC
-        """,
-        (ticket_ids,),
-    )
+    if include_internal:
+        cur.execute(
+            """
+            SELECT id, ticket_id, sender_type, sender_name, body,
+                   is_internal_note, created_at
+            FROM crm_ticket_messages
+            WHERE ticket_id = ANY(%s)
+            ORDER BY created_at ASC, id ASC
+            """,
+            (ticket_ids,),
+        )
+    else:
+        cur.execute(
+            """
+            SELECT id, ticket_id, sender_type, sender_name, body,
+                   is_internal_note, created_at
+            FROM crm_ticket_messages
+            WHERE ticket_id = ANY(%s) AND is_internal_note = FALSE
+            ORDER BY created_at ASC, id ASC
+            """,
+            (ticket_ids,),
+        )
     by_ticket: dict[int, list[dict]] = {tid: [] for tid in ticket_ids}
     for row in cur.fetchall():
         by_ticket[row["ticket_id"]].append(
@@ -2527,6 +2938,7 @@ def _attach_ticket_messages(cur, tickets: list[dict]) -> list[dict]:
                 "sender_type": row["sender_type"],
                 "sender_name": row["sender_name"],
                 "body": row["body"],
+                "is_internal_note": bool(row["is_internal_note"]),
                 "created_at": row["created_at"].isoformat(),
             }
         )
@@ -2682,6 +3094,7 @@ def add_customer_ticket_message_internal(
             "sender_type": msg["sender_type"],
             "sender_name": msg["sender_name"],
             "body": msg["body"],
+            "is_internal_note": False,
             "created_at": msg["created_at"].isoformat(),
         }
     }
@@ -2752,7 +3165,7 @@ def list_tickets_operator(
             }
             for r in cur.fetchall()
         ]
-        _attach_ticket_messages(cur, tickets)
+        _attach_ticket_messages(cur, tickets, include_internal=True)
     return tickets
 
 
@@ -2819,8 +3232,11 @@ def add_operator_ticket_message(
     ticket_id: int,
     operator: dict,
     body: str,
+    *,
+    is_internal_note: bool = False,
 ) -> dict:
-    """Відповісти клієнту в тікеті й записати повідомлення в crm_communications."""
+    """Додати відповідь клієнту або внутрішню нотатку команди у тред тікета."""
+    # 1. Перевіряємо RBAC-права оператора та блокуємо тікет FOR UPDATE
     assert_operator_permission(operator, "can_manage_tickets", "can_manage_deals")
     with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
         cur.execute(
@@ -2836,46 +3252,73 @@ def add_operator_ticket_message(
         if ticket is None:
             raise CrmError("Тікет не знайдено", 404)
 
+        # 2. Зберігаємо повідомлення з прапорцем is_internal_note та автором
         cur.execute(
             """
             INSERT INTO crm_ticket_messages (
-                ticket_id, sender_type, sender_name, body
+                ticket_id, sender_type, sender_operator_id,
+                sender_name, body, is_internal_note
             )
-            VALUES (%s, 'operator', %s, %s)
-            RETURNING id, sender_type, sender_name, body, created_at
+            VALUES (%s, 'operator', %s, %s, %s, %s)
+            RETURNING id, sender_type, sender_name, body,
+                      is_internal_note, created_at
             """,
-            (ticket_id, operator["full_name"], body),
+            (
+                ticket_id,
+                operator["id"],
+                operator["full_name"],
+                body,
+                is_internal_note,
+            ),
         )
         msg = require_row(cur.fetchone(), "add_operator_ticket_message")
-        next_status = (
-            "waiting_customer"
-            if ticket["status"] in ("open", "in_progress")
-            else ticket["status"]
-        )
-        cur.execute(
-            """
-            UPDATE crm_tickets
-            SET status = %s,
-                assigned_operator_id = COALESCE(assigned_operator_id, %s),
-                updated_at = now()
-            WHERE id = %s
-            """,
-            (next_status, operator["id"], ticket_id),
-        )
-        _log_communication_in_tx(
-            cur,
-            customer_id=ticket["customer_id"],
-            channel="in_app",
-            template_key="ticket_reply",
-            subject=f"Відповідь підтримки · Тікет №{ticket_id}: {ticket['subject']}",
-            body=body,
-        )
+
+        # 3. Внутрішня нотатка не змінює статус і не створює клієнтських сповіщень
+        if is_internal_note:
+            next_status = ticket["status"]
+            cur.execute(
+                """
+                UPDATE crm_tickets
+                SET assigned_operator_id = COALESCE(assigned_operator_id, %s),
+                    updated_at = now()
+                WHERE id = %s
+                """,
+                (operator["id"], ticket_id),
+            )
+        else:
+            next_status = (
+                "waiting_customer"
+                if ticket["status"] in ("open", "in_progress")
+                else ticket["status"]
+            )
+            cur.execute(
+                """
+                UPDATE crm_tickets
+                SET status = %s,
+                    assigned_operator_id = COALESCE(assigned_operator_id, %s),
+                    first_response_at = COALESCE(first_response_at, now()),
+                    updated_at = now()
+                WHERE id = %s
+                """,
+                (next_status, operator["id"], ticket_id),
+            )
+            _log_communication_in_tx(
+                cur,
+                customer_id=ticket["customer_id"],
+                channel="in_app",
+                template_key="ticket_reply",
+                subject=(
+                    f"Відповідь підтримки · Тікет №{ticket_id}: {ticket['subject']}"
+                ),
+                body=body,
+            )
     return {
         "message": {
             "id": msg["id"],
             "sender_type": msg["sender_type"],
             "sender_name": msg["sender_name"],
             "body": msg["body"],
+            "is_internal_note": bool(msg["is_internal_note"]),
             "created_at": msg["created_at"].isoformat(),
         },
         "ticket_status": next_status,

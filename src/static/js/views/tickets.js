@@ -1,15 +1,22 @@
 /* Екран Тікети підтримки — Split-Pane Support Inbox із швидкими відповідями */
 
-import { crmApi } from "../api.js";
+import { crmApi } from "../api.js?v=20261215b";
 import {
   el,
   formatDate,
+  formatInlineCurrencyNodes,
+  labelPriority,
+  labelSenderType,
+  labelTicketCategory,
+  labelTicketStatus,
   priorityPill,
+  setChildren,
   showToast,
   ticketStatusPill,
   tierPill,
-} from "../dom.js";
-import { crmState } from "../state.js";
+} from "../dom.js?v=20261215b";
+import { createIcon } from "../icons.js?v=20261215b";
+import { crmState } from "../state.js?v=20261215b";
 
 const QUICK_REPLIES = [
   {
@@ -48,7 +55,7 @@ export async function renderTicketsView(container, ctx) {
     className: "input",
     attrs: {
       type: "search",
-      placeholder: "Пошук тікета за темою, #ID або клієнтом...",
+      placeholder: "Тема, #ID або клієнт...",
       value: crmState.ticketSearch,
     },
     on: {
@@ -65,6 +72,7 @@ export async function renderTicketsView(container, ctx) {
     "select",
     {
       className: "select",
+      attrs: { "aria-label": "Фільтр статусу тікетів" },
       on: {
         change: () => {
           crmState.ticketStatus = statusSel.value;
@@ -74,7 +82,7 @@ export async function renderTicketsView(container, ctx) {
     },
     ["", "open", "in_progress", "waiting_customer", "resolved", "closed"].map((st) =>
       el("option", {
-        text: st || "Усі статуси",
+        text: st ? labelTicketStatus(st) : "Усі статуси",
         attrs: { value: st, selected: crmState.ticketStatus === st },
       }),
     ),
@@ -84,6 +92,7 @@ export async function renderTicketsView(container, ctx) {
     "select",
     {
       className: "select",
+      attrs: { "aria-label": "Фільтр пріоритету тікетів" },
       on: {
         change: () => {
           crmState.ticketPriority = prioritySel.value;
@@ -93,7 +102,7 @@ export async function renderTicketsView(container, ctx) {
     },
     ["", "urgent", "high", "normal", "low"].map((pr) =>
       el("option", {
-        text: pr || "Усі пріоритети",
+        text: pr ? labelPriority(pr) : "Усі пріоритети",
         attrs: { value: pr, selected: crmState.ticketPriority === pr },
       }),
     ),
@@ -118,7 +127,8 @@ export async function renderTicketsView(container, ctx) {
   ]);
 
   if (!tickets.length) {
-    container.replaceChildren(
+    setChildren(
+      container,
       el("div", { className: "panel" }, [
         toolbar,
         el("div", {
@@ -173,7 +183,8 @@ export async function renderTicketsView(container, ctx) {
 
   const rightDetail = buildTicketDetail(activeTicket, ctx);
 
-  container.replaceChildren(
+  setChildren(
+    container,
     toolbar,
     el("div", { className: "split-inbox" }, [leftList, rightDetail]),
   );
@@ -184,6 +195,7 @@ function buildTicketDetail(t, ctx) {
     "select",
     {
       className: "select",
+      attrs: { "aria-label": "Статус тікета" },
       on: {
         change: async () => {
           try {
@@ -191,7 +203,7 @@ function buildTicketDetail(t, ctx) {
               status: statusSelect.value,
               assign_to_me: true,
             });
-            showToast(`Статус тікета #${t.id} → ${statusSelect.value}`);
+            showToast(`Статус тікета #${t.id}: ${labelTicketStatus(statusSelect.value)}`);
             ctx.reloadView();
           } catch (err) {
             showToast(err.message);
@@ -200,7 +212,10 @@ function buildTicketDetail(t, ctx) {
       },
     },
     ["open", "in_progress", "waiting_customer", "resolved", "closed"].map((st) =>
-      el("option", { text: st, attrs: { value: st, selected: t.status === st } }),
+      el("option", {
+        text: labelTicketStatus(st),
+        attrs: { value: st, selected: t.status === st },
+      }),
     ),
   );
 
@@ -208,11 +223,12 @@ function buildTicketDetail(t, ctx) {
     "select",
     {
       className: "select",
+      attrs: { "aria-label": "Пріоритет тікета" },
       on: {
         change: async () => {
           try {
             await crmApi.updateTicket(t.id, { priority: prioritySelect.value });
-            showToast(`Пріоритет тікета #${t.id} → ${prioritySelect.value}`);
+            showToast(`Пріоритет тікета #${t.id}: ${labelPriority(prioritySelect.value)}`);
             ctx.reloadView();
           } catch (err) {
             showToast(err.message);
@@ -221,7 +237,10 @@ function buildTicketDetail(t, ctx) {
       },
     },
     ["low", "normal", "high", "urgent"].map((pr) =>
-      el("option", { text: pr, attrs: { value: pr, selected: t.priority === pr } }),
+      el("option", {
+        text: labelPriority(pr),
+        attrs: { value: pr, selected: t.priority === pr },
+      }),
     ),
   );
 
@@ -244,7 +263,20 @@ function buildTicketDetail(t, ctx) {
 
   const replyInput = el("textarea", {
     className: "textarea",
-    attrs: { rows: "3", placeholder: "Напишіть відповідь клієнту (потрапить у кабінет і crm_communications)..." },
+    attrs: {
+      rows: "3",
+      placeholder: "Напишіть відповідь клієнту (потрапить у кабінет і журнал комунікацій)...",
+    },
+  });
+
+  const internalCheckbox = el("input", {
+    className: "internal-note-toggle__input",
+    attrs: { type: "checkbox" },
+  });
+
+  const replyHint = el("span", {
+    className: "muted",
+    text: "Відповідь автоматично переводить тікет у статус «Очікує клієнта» і логується в комунікаціях.",
   });
 
   const sendBtn = el("button", {
@@ -255,10 +287,15 @@ function buildTicketDetail(t, ctx) {
       click: async () => {
         const text = replyInput.value.trim();
         if (!text) return;
+        const isInternal = internalCheckbox.checked;
         sendBtn.disabled = true;
         try {
-          await crmApi.replyTicket(t.id, text);
-          showToast(`Відповідь у тікет #${t.id} надіслано`);
+          await crmApi.replyTicket(t.id, text, { isInternalNote: isInternal });
+          showToast(
+            isInternal
+              ? `Внутрішню нотатку в тікеті #${t.id} збережено`
+              : `Відповідь у тікет #${t.id} надіслано`,
+          );
           ctx.reloadView();
         } catch (err) {
           showToast(err.message);
@@ -266,6 +303,29 @@ function buildTicketDetail(t, ctx) {
         }
       },
     },
+  });
+
+  const internalToggleLabel = el("label", { className: "internal-note-toggle" }, [
+    internalCheckbox,
+    el("span", { className: "internal-note-toggle__track", attrs: { "aria-hidden": "true" } }),
+    createIcon("lock", { size: 13 }),
+    el("span", { text: "Внутрішня нотатка (лише для команди)" }),
+  ]);
+
+  internalCheckbox.addEventListener("change", () => {
+    const isInternal = internalCheckbox.checked;
+    internalToggleLabel.classList.toggle("is-active", isInternal);
+    replyInput.classList.toggle("textarea--internal", isInternal);
+    replyInput.setAttribute(
+      "placeholder",
+      isInternal
+        ? "Напишіть внутрішню нотатку для команди CRM (клієнт її не побачить)..."
+        : "Напишіть відповідь клієнту (потрапить у кабінет і журнал комунікацій)...",
+    );
+    replyHint.textContent = isInternal
+      ? "Внутрішня нотатка видима лише операторам CRM — не надсилається клієнту і не змінює статус тікета."
+      : "Відповідь автоматично переводить тікет у статус «Очікує клієнта» і логується в комунікаціях.";
+    sendBtn.textContent = isInternal ? "Зберегти нотатку" : "Надіслати відповідь";
   });
 
   const quickReplyRow = el(
@@ -297,12 +357,20 @@ function buildTicketDetail(t, ctx) {
             attrs: { type: "button" },
             on: { click: () => ctx.openCustomer360(t.customer_id) },
           }),
-          t.external_order_id ? ` · Замовлення №${t.external_order_id}` : "",
+          t.external_order_id ? " · " : null,
+          t.external_order_id
+            ? el("button", {
+                className: "link-btn mono",
+                text: `Замовлення №${t.external_order_id}`,
+                attrs: { type: "button" },
+                on: { click: () => ctx.openOrderDetail(t.external_order_id) },
+              })
+            : null,
         ]),
       ]),
       el("div", { className: "badge-row" }, [
         tierPill(t.customer_tier),
-        el("span", { className: "pill", text: t.category }),
+        el("span", { className: "pill", text: labelTicketCategory(t.category) }),
         el("span", {
           className: "pill",
           text: `Відп.: ${t.assigned_operator_name || "не призначено"}`,
@@ -313,24 +381,39 @@ function buildTicketDetail(t, ctx) {
     el(
       "div",
       { className: "thread-box" },
-      (t.messages || []).map((m) =>
-        el("div", { className: `msg-bubble msg-bubble--${m.sender_type}` }, [
-          el("div", { className: "msg-bubble__meta" }, [
-            el("span", { text: `${m.sender_name} (${m.sender_type})` }),
-            el("span", { text: formatDate(m.created_at) }),
-          ]),
-          el("div", { text: m.body }),
-        ]),
-      ),
+      (t.messages || []).map((m) => {
+        const isInternal = Boolean(m.is_internal_note);
+        return el(
+          "div",
+          {
+            className: isInternal
+              ? "msg-bubble msg-bubble--internal"
+              : `msg-bubble msg-bubble--${m.sender_type}`,
+          },
+          [
+            el("div", { className: "msg-bubble__meta" }, [
+              el("span", { className: "msg-bubble__author" }, [
+                el("span", { text: `${m.sender_name} · ${labelSenderType(m.sender_type)}` }),
+                isInternal
+                  ? el("span", { className: "pill pill--vip" }, [
+                      createIcon("lock", { size: 11 }),
+                      el("span", { text: "Внутрішня нотатка" }),
+                    ])
+                  : null,
+              ]),
+              el("span", { className: "tabular", text: formatDate(m.created_at) }),
+            ]),
+            el("div", {}, formatInlineCurrencyNodes(m.body)),
+          ],
+        );
+      }),
     ),
     quickReplyRow,
     el("div", { className: "form-stack" }, [
+      el("div", { className: "badge-row" }, [internalToggleLabel]),
       replyInput,
       el("div", { className: "badge-row" }, [
-        el("span", {
-          className: "muted",
-          text: "Відповідь автоматично переводить тікет у waiting_customer і логується в комунікаціях.",
-        }),
+        replyHint,
         el("span", { className: "toolbar__spacer" }),
         sendBtn,
       ]),

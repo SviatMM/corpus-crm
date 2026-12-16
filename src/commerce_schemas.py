@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 
-from schemas import CustomerTier, StrictBaseModel
+from schemas import CustomerSegment, CustomerTier, StrictBaseModel
 
 
 def _ensure_utc(value: datetime | None) -> datetime | None:
@@ -199,12 +199,22 @@ class DealUpdateRequest(StrictBaseModel):
     priority: DealPriority | None = None
     expected_close_date: date | None = None
     lost_reason: str | None = Field(default=None, max_length=300)
+    note: str | None = Field(default=None, max_length=500)
 
     @field_validator("title")
     @classmethod
     def check_title(cls, value: str | None) -> str | None:
         """Перевірити непорожність назви, якщо вона передана."""
         return None if value is None else _strip_required(value, min_len=2)
+
+    @field_validator("note")
+    @classmethod
+    def normalize_note(cls, value: str | None) -> str | None:
+        """Очистити опційний коментар / наступний крок угоди."""
+        if value is None:
+            return None
+        clean = value.strip()
+        return clean or None
 
 
 class DealMoveStageRequest(StrictBaseModel):
@@ -339,6 +349,7 @@ class CustomerCreateRequest(StrictBaseModel):
     lead_source: LeadSource = "b2b"
     preferred_channel: PreferredChannel = "email"
     tier: CustomerTier = "standard"
+    segment: CustomerSegment | None = None
 
     @field_validator("email")
     @classmethod

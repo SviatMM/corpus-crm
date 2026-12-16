@@ -343,6 +343,55 @@ CREATE TABLE IF NOT EXISTS crm_orders (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS crm_supply_shipments (
+    id BIGSERIAL PRIMARY KEY,
+    shipment_kind TEXT NOT NULL
+        CONSTRAINT chk_crm_supply_kind CHECK (
+            shipment_kind IN ('purchase_order', 'stock_transfer')
+        ),
+    external_id BIGINT NOT NULL
+        CONSTRAINT chk_crm_supply_ext_id CHECK (external_id > 0),
+    reference_code TEXT NOT NULL
+        CONSTRAINT chk_crm_supply_ref_code CHECK (
+            btrim(reference_code) <> '' AND char_length(reference_code) <= 40
+        ),
+    status TEXT NOT NULL
+        CONSTRAINT chk_crm_supply_status CHECK (
+            status IN ('draft', 'ordered', 'created', 'in_transit', 'received', 'cancelled')
+        ),
+    origin_name TEXT NOT NULL
+        CONSTRAINT chk_crm_supply_origin CHECK (
+            btrim(origin_name) <> '' AND char_length(origin_name) <= 200
+        ),
+    origin_country TEXT NOT NULL DEFAULT ''
+        CONSTRAINT chk_crm_supply_origin_country CHECK (char_length(origin_country) <= 120),
+    destination_name TEXT NOT NULL
+        CONSTRAINT chk_crm_supply_dest CHECK (
+            btrim(destination_name) <> '' AND char_length(destination_name) <= 200
+        ),
+    destination_city TEXT NOT NULL DEFAULT ''
+        CONSTRAINT chk_crm_supply_dest_city CHECK (char_length(destination_city) <= 120),
+    total_units INTEGER NOT NULL DEFAULT 0
+        CONSTRAINT chk_crm_supply_units CHECK (total_units >= 0),
+    total_cost_usd NUMERIC(12, 2) NOT NULL DEFAULT 0.00
+        CONSTRAINT chk_crm_supply_cost CHECK (total_cost_usd >= 0),
+    currency TEXT NOT NULL DEFAULT 'USD'
+        CONSTRAINT chk_crm_supply_currency CHECK (currency IN ('USD', 'EUR', 'UAH')),
+    notes TEXT NOT NULL DEFAULT ''
+        CONSTRAINT chk_crm_supply_notes CHECK (char_length(notes) <= 500),
+    created_by_name TEXT NOT NULL DEFAULT ''
+        CONSTRAINT chk_crm_supply_creator CHECK (char_length(created_by_name) <= 200),
+    items_summary JSONB NOT NULL DEFAULT '[]'::jsonb
+        CONSTRAINT chk_crm_supply_items_array CHECK (
+            jsonb_typeof(items_summary) = 'array'
+        ),
+    ordered_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expected_arrival_at TIMESTAMPTZ,
+    received_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (shipment_kind, external_id)
+);
+
 -- ============================================================================
 -- ДОМЕН 4 · КАСТОМНІ ВОРОНКИ ПРОДАЖІВ І УГОДИ (HUBSPOT PIPELINES, 5 таблиць)
 -- ============================================================================
@@ -1067,6 +1116,10 @@ CREATE INDEX IF NOT EXISTS idx_crm_orders_status
     ON crm_orders (status, ordered_at DESC);
 CREATE INDEX IF NOT EXISTS idx_crm_orders_ordered_at
     ON crm_orders (ordered_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_crm_supply_kind_status
+    ON crm_supply_shipments (shipment_kind, status, ordered_at DESC);
+CREATE INDEX IF NOT EXISTS idx_crm_supply_updated_at
+    ON crm_supply_shipments (updated_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_crm_deal_items_deal
     ON crm_deal_items (deal_id);
 CREATE INDEX IF NOT EXISTS idx_crm_deal_items_variant

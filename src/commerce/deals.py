@@ -470,9 +470,9 @@ def update_deal(deal_id: int, operator: dict, req: DealUpdateRequest) -> dict:
         # 1. Блокуємо угоду FOR UPDATE і застосовуємо часткове оновлення полів
         cur.execute(
             """
-            SELECT id, title, company_id, owner_operator_id, external_order_id,
-                   currency, amount, priority, status, expected_close_date,
-                   lost_reason
+            SELECT id, customer_id, title, company_id, owner_operator_id,
+                   external_order_id, currency, amount, priority, status,
+                   expected_close_date, lost_reason
             FROM crm_deals
             WHERE id = %s
             FOR UPDATE
@@ -487,6 +487,7 @@ def update_deal(deal_id: int, operator: dict, req: DealUpdateRequest) -> dict:
         new_company_id = (
             req.company_id if req.company_id is not None else deal["company_id"]
         )
+        new_title = req.title if req.title is not None else deal["title"]
         new_amount = (
             Decimal(str(req.amount)).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
             if req.amount is not None
@@ -508,7 +509,7 @@ def update_deal(deal_id: int, operator: dict, req: DealUpdateRequest) -> dict:
             WHERE id = %s
             """,
             (
-                req.title if req.title is not None else deal["title"],
+                new_title,
                 new_company_id,
                 (
                     req.owner_operator_id
@@ -533,7 +534,43 @@ def update_deal(deal_id: int, operator: dict, req: DealUpdateRequest) -> dict:
             ),
         )
 
-        # 2. Перераховуємо LTV B2B-компаній у відсортованому порядку ID (deadlock-free)
+        # 2. Якщо передано коментар / наступний крок — фіксуємо в нотатках і Timeline
+        if req.note:
+            cur.execute(
+                """
+                INSERT INTO crm_notes (
+                    customer_id, company_id, deal_id, author_operator_id,
+                    body, is_pinned
+                )
+                VALUES (%s, %s, %s, %s, %s, FALSE)
+                """,
+                (
+                    deal["customer_id"],
+                    new_company_id,
+                    deal_id,
+                    operator["id"],
+                    req.note,
+                ),
+            )
+            cur.execute(
+                """
+                INSERT INTO crm_activities (
+                    customer_id, company_id, deal_id, operator_id,
+                    activity_type, direction, subject, details
+                )
+                VALUES (%s, %s, %s, %s, 'system', 'internal', %s, %s)
+                """,
+                (
+                    deal["customer_id"],
+                    new_company_id,
+                    deal_id,
+                    operator["id"],
+                    f"Оновлено угоду «{new_title}»"[:200],
+                    req.note,
+                ),
+            )
+
+        # 3. Перераховуємо LTV B2B-компаній у відсортованому порядку ID (deadlock-free)
         if deal["status"] == "won":
             affected_companies = sorted(
                 {

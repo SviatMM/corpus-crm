@@ -1,15 +1,21 @@
 /* Екран Дашборду (Command Center): живі KPI + пріоритетні черги */
 
-import { crmApi } from "../api.js";
+import { crmApi } from "../api.js?v=20261215b";
 import {
+  bisStatusPill,
   el,
   formatDate,
+  formatInlineCurrencyNodes,
   formatMoney,
+  labelChannel,
+  labelEventOrTemplate,
   priorityPill,
+  setChildren,
   ticketStatusPill,
   tierPill,
-} from "../dom.js";
-import { crmState } from "../state.js";
+} from "../dom.js?v=20261215b";
+import { createIcon } from "../icons.js?v=20261215b";
+import { crmState } from "../state.js?v=20261215b";
 
 export async function renderDashboardView(container, ctx) {
   const [customersRes, ticketsRes, bisRes, commRes] = await Promise.all([
@@ -48,12 +54,14 @@ export async function renderDashboardView(container, ctx) {
       value: formatMoney(ov.total_ltv),
       sub: `Поріг VIP: ${formatMoney(ov.vip_ltv_threshold)} або ${ov.vip_orders_threshold}+ зам.`,
       target: "customers",
+      isMoney: true,
     },
     {
       label: "Воронка угод",
       value: formatMoney(ov.open_deals_amount),
       sub: `Відкритих угод: ${ov.open_deals ?? 0} · B2B: ${ov.companies_count ?? 0}`,
       target: "deals",
+      isMoney: true,
     },
     {
       label: "Відкриті тікети",
@@ -71,7 +79,7 @@ export async function renderDashboardView(container, ctx) {
 
   const kpiStrip = el(
     "div",
-    { className: "kpi-grid" },
+    { className: "kpi-grid kpi-grid--dashboard" },
     kpis.map((item) =>
       el(
         "button",
@@ -82,7 +90,12 @@ export async function renderDashboardView(container, ctx) {
         },
         [
           el("span", { className: "kpi-card__label", text: item.label }),
-          el("span", { className: "kpi-card__value tabular", text: item.value }),
+          el("span", {
+            className: item.isMoney
+              ? "kpi-card__value money"
+              : "kpi-card__value tabular",
+            text: item.value,
+          }),
           el("span", { className: "kpi-card__sub", text: item.sub }),
         ],
       ),
@@ -94,12 +107,15 @@ export async function renderDashboardView(container, ctx) {
   const topCustomersPanel = el("section", { className: "panel" }, [
     el("div", { className: "panel-head" }, [
       el("h3", { text: "Топ клієнтів за LTV" }),
-      el("button", {
-        className: "btn btn--ghost btn--sm",
-        text: "Усі клієнти →",
-        attrs: { type: "button" },
-        on: { click: () => ctx.navigate("customers") },
-      }),
+      el(
+        "button",
+        {
+          className: "btn btn--ghost btn--sm",
+          attrs: { type: "button" },
+          on: { click: () => ctx.navigate("customers") },
+        },
+        [el("span", { text: "Усі клієнти" }), createIcon("arrow-right", { size: 13 })],
+      ),
     ]),
     topCustomers.length
       ? el(
@@ -114,17 +130,17 @@ export async function renderDashboardView(container, ctx) {
                 on: { click: () => ctx.openCustomer360(c.id) },
               },
               [
-                el("div", {}, [
+                el("div", { className: "mini-row__main" }, [
                   el("strong", { text: c.full_name }),
                   el("div", {
-                    className: "muted",
+                    className: "muted mini-row__sub",
                     text: `${c.email} · ${c.paid_orders_count} оплач.`,
                   }),
                 ]),
-                el("div", { className: "badge-row" }, [
+                el("div", { className: "badge-row badge-row--nowrap" }, [
                   tierPill(c.tier),
                   el("strong", {
-                    className: "tabular",
+                    className: "money",
                     text: formatMoney(c.lifetime_value),
                   }),
                 ]),
@@ -142,12 +158,15 @@ export async function renderDashboardView(container, ctx) {
   const ticketsPanel = el("section", { className: "panel" }, [
     el("div", { className: "panel-head" }, [
       el("h3", { text: `Активні тікети (${openTickets.length})` }),
-      el("button", {
-        className: "btn btn--ghost btn--sm",
-        text: "Відкрити Inbox →",
-        attrs: { type: "button" },
-        on: { click: () => ctx.navigate("tickets") },
-      }),
+      el(
+        "button",
+        {
+          className: "btn btn--ghost btn--sm",
+          attrs: { type: "button" },
+          on: { click: () => ctx.navigate("tickets") },
+        },
+        [el("span", { text: "Усі тікети" }), createIcon("arrow-right", { size: 13 })],
+      ),
     ]),
     openTickets.length
       ? el(
@@ -167,10 +186,10 @@ export async function renderDashboardView(container, ctx) {
                 },
               },
               [
-                el("div", {}, [
+                el("div", { className: "mini-row__main" }, [
                   el("strong", { text: `#${t.id} · ${t.subject}` }),
                   el("div", {
-                    className: "muted",
+                    className: "muted mini-row__sub",
                     text: `${t.customer_name} · ${formatDate(t.updated_at)}`,
                   }),
                 ]),
@@ -193,12 +212,15 @@ export async function renderDashboardView(container, ctx) {
   const bisPanel = el("section", { className: "panel" }, [
     el("div", { className: "panel-head" }, [
       el("h3", { text: "Активний попит Back-in-Stock" }),
-      el("button", {
-        className: "btn btn--ghost btn--sm",
-        text: "Усі підписки →",
-        attrs: { type: "button" },
-        on: { click: () => ctx.navigate("back_in_stock") },
-      }),
+      el(
+        "button",
+        {
+          className: "btn btn--ghost btn--sm",
+          attrs: { type: "button" },
+          on: { click: () => ctx.navigate("back_in_stock") },
+        },
+        [el("span", { text: "Усі підписки" }), createIcon("arrow-right", { size: 13 })],
+      ),
     ]),
     activeBis.length
       ? el(
@@ -206,14 +228,14 @@ export async function renderDashboardView(container, ctx) {
           { className: "mini-list" },
           activeBis.map((s) =>
             el("div", { className: "mini-row" }, [
-              el("div", {}, [
+              el("div", { className: "mini-row__main" }, [
                 el("strong", { text: `${s.product_name} (${s.size})` }),
                 el("div", {
-                  className: "muted",
+                  className: "muted mini-row__sub",
                   text: `${s.customer_name} · ${s.sku}`,
                 }),
               ]),
-              el("span", { className: "pill pill--warn", text: "active" }),
+              bisStatusPill(s.status),
             ]),
           ),
         )
@@ -228,12 +250,15 @@ export async function renderDashboardView(container, ctx) {
   const commsPanel = el("section", { className: "panel" }, [
     el("div", { className: "panel-head" }, [
       el("h3", { text: "Останні комунікації" }),
-      el("button", {
-        className: "btn btn--ghost btn--sm",
-        text: "Весь журнал →",
-        attrs: { type: "button" },
-        on: { click: () => ctx.navigate("communications") },
-      }),
+      el(
+        "button",
+        {
+          className: "btn btn--ghost btn--sm",
+          attrs: { type: "button" },
+          on: { click: () => ctx.navigate("communications") },
+        },
+        [el("span", { text: "Весь журнал" }), createIcon("arrow-right", { size: 13 })],
+      ),
     ]),
     recentComms.length
       ? el(
@@ -241,16 +266,19 @@ export async function renderDashboardView(container, ctx) {
           { className: "mini-list" },
           recentComms.map((m) =>
             el("div", { className: "mini-row" }, [
-              el("div", {}, [
-                el("strong", { text: m.subject }),
+              el("div", { className: "mini-row__main" }, [
+                el("strong", {}, formatInlineCurrencyNodes(m.subject)),
                 el("div", {
-                  className: "muted",
+                  className: "muted mini-row__sub",
                   text: `${m.customer_name} · ${formatDate(m.created_at)}`,
                 }),
               ]),
               el("div", { className: "badge-row" }, [
-                el("span", { className: "pill", text: m.channel }),
-                el("span", { className: "pill pill--info", text: m.template_key }),
+                el("span", { className: "pill", text: labelChannel(m.channel) }),
+                el("span", {
+                  className: "pill pill--info",
+                  text: labelEventOrTemplate(m.template_key),
+                }),
               ]),
             ]),
           ),
@@ -261,7 +289,8 @@ export async function renderDashboardView(container, ctx) {
         }),
   ]);
 
-  container.replaceChildren(
+  setChildren(
+    container,
     kpiStrip,
     el("div", { className: "dashboard-grid" }, [
       topCustomersPanel,

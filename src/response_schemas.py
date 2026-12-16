@@ -152,12 +152,13 @@ class InternalBackInStockUnsubscribeResponse(BaseModel):
 
 
 class TicketMessageOut(BaseModel):
-    """Повідомлення у треді звернення підтримки CORPUS CRM."""
+    """Повідомлення або внутрішня нотатка у треді звернення підтримки CORPUS CRM."""
 
     id: int
     sender_type: str
     sender_name: str
     body: str
+    is_internal_note: bool = False
     created_at: str
 
 
@@ -386,6 +387,22 @@ class CrmOrderOut(BaseModel):
     items_summary: list[dict[str, Any]]
     ordered_at: str
     updated_at: str
+
+
+class CrmOrderDetailOut(CrmOrderOut):
+    """Детальна Read-Only картка замовлення з контактами клієнта й підсумками SKU."""
+
+    customer_phone: str | None = None
+    customer_city: str | None = None
+    fulfillment_label: str
+    items_count: int
+    total_units: int
+
+
+class OrderDetailResponse(BaseModel):
+    """Відповідь детальної картки одного замовлення з crm_orders."""
+
+    order: CrmOrderDetailOut
 
 
 class OrdersListResponse(BaseModel):

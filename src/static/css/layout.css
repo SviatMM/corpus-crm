@@ -18,13 +18,34 @@ body {
   font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.5;
+  overflow-x: clip;
   -webkit-font-smoothing: antialiased;
 }
 
 .tabular,
-.money {
+.money,
+.money-inline {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
+}
+
+.money,
+.money-inline {
+  white-space: nowrap;
+}
+
+.money-inline {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.nowrap {
+  white-space: nowrap;
+}
+
+.text-danger {
+  color: var(--danger);
+  font-weight: 500;
 }
 
 .mono {
@@ -362,6 +383,8 @@ body {
 .topbar__title-group {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .topbar__title {
@@ -371,24 +394,34 @@ body {
   font-weight: 600;
   letter-spacing: 0.01em;
   line-height: 1.1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .topbar__sub {
   font-size: 11px;
   color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .topbar__actions {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
+  min-width: 0;
 }
 
 .cmd-trigger {
   display: inline-flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   height: 32px;
+  min-width: 184px;
+  max-width: 280px;
   padding: 0 11px;
   border: 1px solid var(--line);
   border-radius: var(--radius-none);
@@ -397,7 +430,36 @@ body {
   font: inherit;
   font-size: 12px;
   cursor: pointer;
+  flex-shrink: 0;
   transition: border-color 160ms var(--ease-editorial), color 160ms var(--ease-editorial);
+}
+
+.cmd-trigger__label {
+  flex: 1 0 auto;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.cmd-trigger .kbd {
+  flex-shrink: 0;
+}
+
+@media (max-width: 1120px) {
+  .cmd-trigger {
+    min-width: 164px;
+    max-width: 220px;
+  }
+}
+
+@media (max-width: 920px) and (min-width: 769px) {
+  .cmd-trigger__label,
+  .cmd-trigger .kbd {
+    display: none;
+  }
+  .cmd-trigger {
+    min-width: 0;
+    padding: 0 9px;
+  }
 }
 
 .cmd-trigger:hover {
@@ -417,6 +479,7 @@ body {
 
 .workspace-body {
   padding: 22px 24px 56px;
+  min-width: 0;
   max-width: 1500px;
   width: 100%;
   margin: 0 auto;
@@ -576,7 +639,7 @@ body {
 /* --- Responsive --- */
 @media (max-width: 980px) {
   .app-shell {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .mobile-menu-btn {
@@ -610,6 +673,81 @@ body {
 
   .workspace-body {
     padding: 16px 14px 44px;
+  }
+}
+
+@media (max-width: 768px) {
+  .topbar {
+    height: auto;
+    min-height: var(--topbar-height);
+    padding: 10px 14px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .topbar__left {
+    width: 100%;
+    gap: 10px;
+  }
+
+  .topbar__title-group {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .topbar__title {
+    font-size: 19px;
+    line-height: 1.15;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+
+  .topbar__actions {
+    width: 100%;
+    gap: 6px;
+  }
+
+  .topbar__actions .cmd-trigger {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: none;
+    padding: 0 10px;
+  }
+
+  .topbar__actions .cmd-trigger__label {
+    display: inline;
+  }
+
+  .topbar__actions .cmd-trigger .kbd {
+    display: none;
+  }
+
+  .topbar__actions .btn--sm {
+    padding: 0 9px;
+    flex-shrink: 0;
+  }
+
+  .workspace-body {
+    padding: 14px 12px 44px;
+  }
+}
+
+@media (max-width: 640px) {
+  .drawer__head {
+    padding: 14px 16px;
+  }
+
+  .drawer__body {
+    padding: 14px 16px 36px;
+  }
+
+  .toast {
+    left: 12px;
+    right: 12px;
+    bottom: 12px;
+    max-width: none;
   }
 }
 

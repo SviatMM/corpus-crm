@@ -1,6 +1,6 @@
 /* Тонкий HTTP-клієнт CORPUS CRM (:8102) */
 
-import { crmState, STORAGE_TOKEN_KEY } from "./state.js";
+import { crmState, STORAGE_TOKEN_KEY } from "./state.js?v=20261215b";
 
 let unauthorizedHandler = null;
 
@@ -85,6 +85,27 @@ export const crmApi = {
     qs.set("offset", String(offset));
     return apiRequest(`/api/v1/crm/orders?${qs.toString()}`);
   },
+  getOrder(storeOrderId) {
+    return apiRequest(`/api/v1/crm/orders/${storeOrderId}`);
+  },
+  listSupplyShipments({
+    kind = "",
+    status = "",
+    q = "",
+    limit = 100,
+    offset = 0,
+  } = {}) {
+    const qs = new URLSearchParams();
+    if (kind) qs.set("kind", kind);
+    if (status) qs.set("status", status);
+    if (q.trim()) qs.set("q", q.trim());
+    qs.set("limit", String(limit));
+    qs.set("offset", String(offset));
+    return apiRequest(`/api/v1/crm/supply-shipments?${qs.toString()}`);
+  },
+  getSupplyShipment(shipmentId) {
+    return apiRequest(`/api/v1/crm/supply-shipments/${shipmentId}`);
+  },
   listCustomers({ q = "", tier = "", segment = "" } = {}) {
     const qs = new URLSearchParams();
     if (q.trim()) qs.set("q", q.trim());
@@ -121,10 +142,10 @@ export const crmApi = {
       body: payload,
     });
   },
-  replyTicket(ticketId, body) {
+  replyTicket(ticketId, body, { isInternalNote = false } = {}) {
     return apiRequest(`/api/v1/crm/tickets/${ticketId}/messages`, {
       method: "POST",
-      body: { body },
+      body: { body, is_internal_note: Boolean(isInternalNote) },
     });
   },
   listBackInStock({ status = "" } = {}) {
@@ -170,6 +191,12 @@ export const crmApi = {
   createDeal(payload) {
     return apiRequest("/api/v1/crm/deals", {
       method: "POST",
+      body: payload,
+    });
+  },
+  updateDeal(dealId, payload) {
+    return apiRequest(`/api/v1/crm/deals/${dealId}`, {
+      method: "PATCH",
       body: payload,
     });
   },

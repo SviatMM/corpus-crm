@@ -1,8 +1,14 @@
 /* Екран Back-in-Stock: агрегація попиту по SKU + повний журнал підписок */
 
-import { crmApi } from "../api.js";
-import { el, formatDate } from "../dom.js";
-import { crmState } from "../state.js";
+import { crmApi } from "../api.js?v=20261215b";
+import {
+  bisStatusPill,
+  el,
+  formatDate,
+  labelBisStatus,
+  setChildren,
+} from "../dom.js?v=20261215b";
+import { crmState } from "../state.js?v=20261215b";
 
 export async function renderBackInStockView(container, ctx) {
   const res = await crmApi.listBackInStock({ status: crmState.bisStatus });
@@ -32,6 +38,7 @@ export async function renderBackInStockView(container, ctx) {
     "select",
     {
       className: "select",
+      attrs: { "aria-label": "Фільтр статусу підписок" },
       on: {
         change: () => {
           crmState.bisStatus = statusSel.value;
@@ -41,7 +48,7 @@ export async function renderBackInStockView(container, ctx) {
     },
     ["", "active", "notified", "cancelled"].map((st) =>
       el("option", {
-        text: st || "Усі статуси",
+        text: st ? labelBisStatus(st) : "Усі статуси",
         attrs: { value: st, selected: crmState.bisStatus === st },
       }),
     ),
@@ -73,7 +80,8 @@ export async function renderBackInStockView(container, ctx) {
     : null;
 
   if (!subs.length) {
-    container.replaceChildren(
+    setChildren(
+      container,
       el("div", { className: "panel" }, [
         toolbar,
         el("div", {
@@ -110,19 +118,9 @@ export async function renderBackInStockView(container, ctx) {
               el("div", { className: "muted mono", text: s.sku }),
             ]),
             el("td", { text: `${s.size} · ${s.color}` }),
-            el("td", {}, [
-              el("span", {
-                className:
-                  s.status === "notified"
-                    ? "pill pill--ok"
-                    : s.status === "active"
-                      ? "pill pill--warn"
-                      : "pill",
-                text: s.status,
-              }),
-            ]),
+            el("td", {}, [bisStatusPill(s.status)]),
             el("td", {
-              className: "tabular muted",
+              className: "tabular muted nowrap",
               text: `${formatDate(s.created_at)}${s.notified_at ? ` → ${formatDate(s.notified_at)}` : ""}`,
             }),
           ]),
@@ -131,7 +129,8 @@ export async function renderBackInStockView(container, ctx) {
     ]),
   ]);
 
-  container.replaceChildren(
+  setChildren(
+    container,
     demandCards,
     el("div", { className: "panel" }, [toolbar, table]),
   );

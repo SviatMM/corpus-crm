@@ -21,11 +21,13 @@ from schemas import (
     CustomerNoteCreateRequest,
     CustomerUpdateRequest,
     OperatorLoginRequest,
+    TicketMessageCreateRequest,
     TicketUpdateRequest,
 )
 from service import (
     CrmError,
     _build_operator_permissions,
+    _derive_order_fulfillment_label,
     assert_operator_permission,
     compute_customer_metrics,
 )
@@ -302,3 +304,23 @@ def test_operator_permissions_matrix_blocks_readonly_analyst() -> None:
         with pytest.raises(CrmError) as exc_info:
             assert_operator_permission(analyst, flag)
         assert exc_info.value.status_code == 403
+
+
+def test_ticket_message_internal_note_schema_and_order_fulfillment_label() -> None:
+    """Перевіряємо DTO внутрішньої нотатки тікета й визначення фулфілменту."""
+    # 1. TicketMessageCreateRequest підтримує is_internal_note із дефолтом False
+    public_msg = TicketMessageCreateRequest(body="  Відповідь клієнту  ")
+    assert public_msg.body == "Відповідь клієнту"
+    assert public_msg.is_internal_note is False
+
+    internal_msg = TicketMessageCreateRequest(
+        body="  Перевірити залишок у ST-LVIV  ",
+        is_internal_note=True,
+    )
+    assert internal_msg.body == "Перевірити залишок у ST-LVIV"
+    assert internal_msg.is_internal_note is True
+
+    # 2. _derive_order_fulfillment_label визначає простір за ТТН або каналом
+    assert "ST-KYIV" in _derive_order_fulfillment_label("pos", "CT-ST-KYIV-00017")
+    assert "WH-KYIV-HUB" in _derive_order_fulfillment_label("web", "20451223882526")
+    assert "B2B" in _derive_order_fulfillment_label("b2b", None)

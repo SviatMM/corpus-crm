@@ -10,9 +10,9 @@
       rel="stylesheet"
       href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@400;500;600&family=Inter:wght@400;500;600&display=swap"
     />
-    <link rel="stylesheet" href="/static/css/tokens.css" />
-    <link rel="stylesheet" href="/static/css/layout.css" />
-    <link rel="stylesheet" href="/static/css/components.css" />
+    <link rel="stylesheet" href="/static/css/tokens.css?v=20261215b" />
+    <link rel="stylesheet" href="/static/css/layout.css?v=20261215b" />
+    <link rel="stylesheet" href="/static/css/components.css?v=20261215b" />
   </head>
   <body>
     <section id="login-view" class="auth-screen">
@@ -222,9 +222,9 @@
           </div>
 
           <div class="topbar__actions">
-            <button id="btn-cmd-open" class="cmd-trigger" type="button">
+            <button id="btn-cmd-open" class="cmd-trigger" type="button" aria-label="Швидкий пошук клієнтів і розділів">
               <span class="icon-slot" data-icon="search" data-size="14"></span>
-              <span>Швидкий пошук клієнтів і розділів...</span>
+              <span class="cmd-trigger__label">Пошук...</span>
               <span class="kbd">⌘K</span>
             </button>
             <button id="btn-theme-toggle" class="btn btn--outline btn--sm" type="button" title="Перемкнути темну/світлу тему">
@@ -272,6 +272,6 @@
     </div>
 
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-    <script type="module" src="/static/js/app.js"></script>
+    <script type="module" src="/static/js/app.js?v=20261215b"></script>
   </body>
 </html>

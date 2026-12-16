@@ -109,9 +109,10 @@ class TicketUpdateRequest(StrictBaseModel):
 
 
 class TicketMessageCreateRequest(StrictBaseModel):
-    """Повідомлення у треді тікета підтримки (від клієнта або оператора)."""
+    """Повідомлення або внутрішня нотатка у треді тікета підтримки."""
 
     body: str = Field(min_length=1, max_length=3000)
+    is_internal_note: bool = False
 
     @field_validator("body")
     @classmethod
@@ -218,7 +219,7 @@ class BackfillOrderItem(StrictBaseModel):
         allow_inf_nan=False,
     )
     tracking_number: str | None = Field(default=None, max_length=120)
-    items_summary: list[dict[str, Any]] = Field(default_factory=list, max_length=100)
+    items_summary: list[dict[str, Any]] = Field(default_factory=list, max_length=500)
     ordered_at: datetime | None = None
 
     @field_validator("customer_email")
@@ -247,3 +248,44 @@ class OrdersBackfillSyncRequest(StrictBaseModel):
     """Пакетний запит ідемпотентного backfill замовлень із store_db у crm_orders."""
 
     orders: list[BackfillOrderItem] = Field(max_length=1000)
+
+
+class BackfillSupplyShipmentItem(StrictBaseModel):
+    """Знімок однієї поставки (PO) або погрузки (Transfer) для crm_supply_shipments."""
+
+    shipment_kind: Literal["purchase_order", "stock_transfer"]
+    external_id: int = Field(gt=0)
+    reference_code: str = Field(min_length=2, max_length=40)
+    status: Literal[
+        "draft", "ordered", "created", "in_transit", "received", "cancelled"
+    ]
+    origin_name: str = Field(min_length=1, max_length=200)
+    origin_country: str = Field(default="", max_length=120)
+    destination_name: str = Field(min_length=1, max_length=200)
+    destination_city: str = Field(default="", max_length=120)
+    total_units: int = Field(default=0, ge=0)
+    total_cost_usd: Decimal = Field(
+        default=Decimal("0.00"),
+        ge=Decimal("0.00"),
+        le=Decimal("9999999999.99"),
+        allow_inf_nan=False,
+    )
+    currency: Literal["USD", "EUR", "UAH"] = "USD"
+    notes: str = Field(default="", max_length=500)
+    created_by_name: str = Field(default="", max_length=200)
+    items_summary: list[dict[str, Any]] = Field(default_factory=list, max_length=500)
+    ordered_at: datetime | None = None
+    expected_arrival_at: datetime | None = None
+    received_at: datetime | None = None
+
+    @field_validator("ordered_at", "expected_arrival_at", "received_at")
+    @classmethod
+    def normalize_supply_timestamps(cls, value: datetime | None) -> datetime | None:
+        """Нормалізувати часові мітки поставки до UTC."""
+        return _ensure_utc(value)
+
+
+class SupplyBackfillSyncRequest(StrictBaseModel):
+    """Пакетний запит ідемпотентного backfill поставок і погрузок у CRM."""
+
+    shipments: list[BackfillSupplyShipmentItem] = Field(max_length=1000)

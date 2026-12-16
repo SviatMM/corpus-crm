@@ -1,22 +1,31 @@
 /* Точка входу модульного CORPUS CRM UI: роутер, sidebar, ⌘K Command Palette та auth */
 
-import { crmApi, setUnauthorizedHandler } from "./api.js";
-import { el, initials, showToast, tierPill } from "./dom.js";
-import { hydrateStaticIcons } from "./icons.js";
-import { applyTheme, crmState, STORAGE_TOKEN_KEY, VIEW_META } from "./state.js";
-import { renderBackInStockView } from "./views/back_in_stock.js";
-import { renderCommunicationsView } from "./views/communications.js";
-import { openCustomer360Drawer, renderCustomersView } from "./views/customers.js";
-import { renderDashboardView } from "./views/dashboard.js";
-import { renderOrdersView } from "./views/orders.js";
+import { crmApi, setUnauthorizedHandler } from "./api.js?v=20261215b";
+import {
+  closeTopCrmModal,
+  el,
+  hasOpenCrmModal,
+  initials,
+  labelOperatorRole,
+  setChildren,
+  showToast,
+  tierPill,
+} from "./dom.js?v=20261215b";
+import { hydrateStaticIcons } from "./icons.js?v=20261215b";
+import { applyTheme, crmState, STORAGE_TOKEN_KEY, VIEW_META } from "./state.js?v=20261215b";
+import { renderBackInStockView } from "./views/back_in_stock.js?v=20261215b";
+import { renderCommunicationsView } from "./views/communications.js?v=20261215b";
+import { openCustomer360Drawer, renderCustomersView } from "./views/customers.js?v=20261215b";
+import { renderDashboardView } from "./views/dashboard.js?v=20261215b";
+import { openOrderDetailModal, renderOrdersView } from "./views/orders.js?v=20261215b";
 import {
   renderCatalogView,
   renderCompaniesView,
   renderDealsView,
   renderSettingsView,
   renderTasksView,
-} from "./views/commerce.js";
-import { renderTicketsView } from "./views/tickets.js";
+} from "./views/commerce.js?v=20261215b";
+import { renderTicketsView } from "./views/tickets.js?v=20261215b";
 
 const VIEW_RENDERERS = {
   dashboard: renderDashboardView,
@@ -47,6 +56,9 @@ const ctx = {
     crmState.drawerTab = "orders";
     return openCustomer360Drawer(customerId, ctx);
   },
+  openOrderDetail(storeOrderId) {
+    return openOrderDetailModal(storeOrderId, ctx);
+  },
   closeCustomer360() {
     document.getElementById("customer-drawer")?.classList.add("hidden");
     crmState.activeCustomerId = null;
@@ -66,7 +78,7 @@ function renderShell() {
     const roleEl = document.getElementById("operator-role");
     const avEl = document.getElementById("operator-avatar");
     if (nameEl) nameEl.textContent = crmState.operator.full_name;
-    if (roleEl) roleEl.textContent = crmState.operator.role;
+    if (roleEl) roleEl.textContent = labelOperatorRole(crmState.operator.role);
     if (avEl) avEl.textContent = initials(crmState.operator.full_name);
     syncNavHighlight();
   }
@@ -121,7 +133,7 @@ async function loadCurrentView() {
   const seq = ++crmState.loadSeq;
   const body = document.getElementById("workspace-body");
   if (!body) return;
-  body.replaceChildren(el("p", { className: "muted", text: "Завантаження даних CORPUS CRM..." }));
+  setChildren(body, el("p", { className: "muted", text: "Завантаження даних CORPUS CRM..." }));
 
   try {
     const ov = await crmApi.getOverview();
@@ -133,7 +145,8 @@ async function loadCurrentView() {
     await renderer(body, ctx);
   } catch (err) {
     if (seq !== crmState.loadSeq) return;
-    body.replaceChildren(
+    setChildren(
+      body,
       el("div", { className: "alert-error", text: err.message || "Помилка завантаження розділу" }),
     );
   }
@@ -230,10 +243,11 @@ function renderCmdResults(rawQuery) {
     );
   }
 
-  list.replaceChildren(
-    ...(items.length
+  setChildren(
+    list,
+    items.length
       ? items
-      : [el("div", { className: "empty-state", text: "Нічого не знайдено." })]),
+      : [el("div", { className: "empty-state", text: "Нічого не знайдено." })],
   );
 }
 
@@ -281,7 +295,15 @@ async function bootstrap() {
         openCmdModal();
       }
     } else if (e.key === "Escape") {
-      closeCmdModal();
+      if (hasOpenCrmModal()) {
+        closeTopCrmModal();
+        return;
+      }
+      const cmdModal = document.getElementById("cmd-modal");
+      if (cmdModal && !cmdModal.classList.contains("hidden")) {
+        closeCmdModal();
+        return;
+      }
       ctx.closeCustomer360();
       closeMobileSidebar();
     }

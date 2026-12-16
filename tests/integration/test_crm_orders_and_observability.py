@@ -586,3 +586,327 @@ def test_alembic_0002_crm_orders_head_and_seed_demo_prod_guard(
         idx_row = cur.fetchone()
         assert idx_row is not None
         assert idx_row["indisunique"] is True
+
+
+def test_crm_order_detail_endpoint_and_404() -> None:
+    """GET /api/v1/crm/orders/{store_order_id} віддає повні позиції, клієнта та 404."""
+    if not crm_db_ready():
+        pytest.skip("База crm_db (:5435) недоступна")
+
+    suffix = uuid.uuid4().hex[:8]
+    token, admin_headers = _login_default_admin()
+    svc_headers = {"X-Corpus-Crm-Key": crm_settings.service_api_key}
+    store_order_id = 965_000 + (int(suffix, 16) % 40_000)
+    missing_order_id = store_order_id + 999
+    cust_email = f"order.detail.{suffix}@corpusterrae.ua"
+    customer_id: int | None = None
+
+    try:
+        # 1. Без авторизації ендпоінт закритий (401)
+        st_unauth, _ = asgi_request("GET", f"/api/v1/crm/orders/{store_order_id}")
+        assert st_unauth == 401
+
+        # 2. Створюємо клієнта та замовлення з кількома позиціями SKU
+        st_cust, cust_res = asgi_request(
+            "POST",
+            "/api/v1/crm/customers",
+            headers=admin_headers,
+            payload={
+                "email": cust_email,
+                "full_name": f"Дарина Замовлення {suffix}",
+                "phone": "+380501234567",
+                "city": "Львів",
+                "tier": "vip",
+                "segment": "vip",
+                "lead_source": "showroom",
+            },
+        )
+        assert st_cust == 201, cust_res
+        customer_id = int(cust_res["customer"]["id"])
+        assert cust_res["customer"]["segment"] == "vip"
+
+        st_sync, sync_res = asgi_request(
+            "POST",
+            "/api/v1/sync/orders",
+            headers=svc_headers,
+            payload={
+                "orders": [
+                    {
+                        "external_order_id": store_order_id,
+                        "customer_email": cust_email,
+                        "status": "shipped",
+                        "payment_status": "paid",
+                        "channel": "pos",
+                        "total": "30700.00",
+                        "tracking_number": f"CT-ST-LVIV-{suffix}",
+                        "items_summary": [
+                            {
+                                "sku": "CT-CENE-S",
+                                "product_name": "Пуховик Cenere Noctis",
+                                "size": "S",
+                                "color": "Окислене Срібло",
+                                "quantity": 1,
+                                "unit_price": "21900.00",
+                            },
+                            {
+                                "sku": "CT-NGHT-M",
+                                "product_name": "Штани Nightwalk Straight",
+                                "size": "M",
+                                "color": "Холодний Попіл",
+                                "quantity": 2,
+                                "unit_price": "4400.00",
+                            },
+                        ],
+                        "ordered_at": datetime.now(UTC).isoformat(),
+                    }
+                ]
+            },
+        )
+        assert st_sync == 200, sync_res
+        assert sync_res["synced_orders"] == 1
+
+        # 3. Запитуємо GET /api/v1/crm/orders/{store_order_id} і звіряємо всі поля
+        st_det, det = asgi_request(
+            "GET",
+            f"/api/v1/crm/orders/{store_order_id}",
+            headers=admin_headers,
+        )
+        assert st_det == 200, det
+        order = det["order"]
+        assert order["external_order_id"] == store_order_id
+        assert order["customer_id"] == customer_id
+        assert order["customer_name"] == f"Дарина Замовлення {suffix}"
+        assert order["customer_phone"] == "+380501234567"
+        assert order["customer_city"] == "Львів"
+        assert order["status"] == "shipped"
+        assert order["payment_status"] == "paid"
+        assert order["tracking_number"] == f"CT-ST-LVIV-{suffix}"
+        assert "ST-LVIV" in order["fulfillment_label"]
+        assert order["items_count"] == 2
+        assert order["total_units"] == 3
+        assert len(order["items_summary"]) == 2
+        assert order["items_summary"][0]["sku"] == "CT-CENE-S"
+
+        # 4. Неіснуюче замовлення повертає чистий 404
+        st_404, body_404 = asgi_request(
+            "GET",
+            f"/api/v1/crm/orders/{missing_order_id}",
+            headers=admin_headers,
+        )
+        assert st_404 == 404
+        assert "detail" in body_404
+    finally:
+        with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
+            _cleanup_order_markers(cur, [], [store_order_id])
+            if customer_id is not None:
+                cur.execute("DELETE FROM crm_customers WHERE id = %s", (customer_id,))
+            cur.execute(
+                "DELETE FROM crm_sessions WHERE token_hash = %s",
+                (hash_session_token(token),),
+            )
+
+
+def test_ticket_internal_note_isolated_from_customer_and_outbox() -> None:
+    """Внутрішня нотатка тікета не йде клієнту, не створює outbox і не змінює статус."""
+    if not crm_db_ready():
+        pytest.skip("База crm_db (:5435) недоступна")
+
+    suffix = uuid.uuid4().hex[:8]
+    token, admin_headers = _login_default_admin()
+    svc_headers = {"X-Corpus-Crm-Key": crm_settings.service_api_key}
+    ext_uid = 975_000 + (int(suffix, 16) % 20_000)
+    customer_id: int | None = None
+
+    try:
+        # 1. Клієнт відкриває тікет через внутрішній S2S-міст
+        st_create, created = asgi_request(
+            "POST",
+            "/api/v1/internal/tickets",
+            headers=svc_headers,
+            payload={
+                "external_user_id": ext_uid,
+                "email": f"internal.note.{suffix}@corpusterrae.ua",
+                "full_name": "Максим Покупець",
+                "tier": "standard",
+                "subject": f"Перевірка доставки {suffix}",
+                "category": "delivery",
+                "message": "Коли відправлять посилку?",
+            },
+        )
+        assert st_create == 201, created
+        ticket_id = int(created["ticket"]["id"])
+        customer_id = int(created["ticket"]["customer_id"])
+
+        with get_crm_connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS cnt FROM crm_outbox_events")
+            outbox_before = int(cur.fetchone()["cnt"])
+
+        # 2. Оператор додає внутрішню нотатку (is_internal_note=True)
+        st_note, note_res = asgi_request(
+            "POST",
+            f"/api/v1/crm/tickets/{ticket_id}/messages",
+            headers=admin_headers,
+            payload={
+                "body": "Внутрішній коментар: уточнити ТТН у менеджера WH-KYIV-HUB",
+                "is_internal_note": True,
+            },
+        )
+        assert st_note == 201, note_res
+        assert note_res["message"]["is_internal_note"] is True
+        assert note_res["ticket_status"] == "open"
+
+        # 3. Перевіряємо: 0 клієнтських сповіщень, 0 outbox, клієнт НЕ бачить нотатку
+        st_notif, notif_res = asgi_request(
+            "GET",
+            f"/api/v1/internal/customers/{ext_uid}/notifications",
+            headers=svc_headers,
+        )
+        assert st_notif == 200
+        assert notif_res["notifications"] == []
+
+        with get_crm_connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS cnt FROM crm_outbox_events")
+            outbox_after = int(cur.fetchone()["cnt"])
+        assert outbox_after == outbox_before
+
+        st_cust_ticks, cust_ticks = asgi_request(
+            "GET",
+            f"/api/v1/internal/tickets/{ext_uid}",
+            headers=svc_headers,
+        )
+        assert st_cust_ticks == 200
+        assert len(cust_ticks["tickets"][0]["messages"]) == 1
+        assert all(
+            m["is_internal_note"] is False for m in cust_ticks["tickets"][0]["messages"]
+        )
+
+        # 4. Оператор бачить внутрішню нотатку в GET /api/v1/crm/tickets
+        st_op_ticks, op_ticks = asgi_request(
+            "GET", "/api/v1/crm/tickets", headers=admin_headers
+        )
+        assert st_op_ticks == 200
+        matched = next(t for t in op_ticks["tickets"] if t["id"] == ticket_id)
+        assert len(matched["messages"]) == 2
+        assert matched["messages"][1]["is_internal_note"] is True
+
+        # 5. Звичайна відповідь (is_internal_note=False) переводить тікет і йде клієнту
+        st_pub, pub_res = asgi_request(
+            "POST",
+            f"/api/v1/crm/tickets/{ticket_id}/messages",
+            headers=admin_headers,
+            payload={
+                "body": "Відправили сьогодні, ТТН вже у вашому кабінеті!",
+                "is_internal_note": False,
+            },
+        )
+        assert st_pub == 201, pub_res
+        assert pub_res["message"]["is_internal_note"] is False
+        assert pub_res["ticket_status"] == "waiting_customer"
+
+        st_notif2, notif_res2 = asgi_request(
+            "GET",
+            f"/api/v1/internal/customers/{ext_uid}/notifications",
+            headers=svc_headers,
+        )
+        assert st_notif2 == 200
+        assert len(notif_res2["notifications"]) == 1
+        assert notif_res2["notifications"][0]["template_key"] == "ticket_reply"
+
+        st_cust_ticks2, cust_ticks2 = asgi_request(
+            "GET",
+            f"/api/v1/internal/tickets/{ext_uid}",
+            headers=svc_headers,
+        )
+        assert st_cust_ticks2 == 200
+        assert len(cust_ticks2["tickets"][0]["messages"]) == 2
+        assert all(
+            m["is_internal_note"] is False
+            for m in cust_ticks2["tickets"][0]["messages"]
+        )
+    finally:
+        with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
+            if customer_id is not None:
+                cur.execute("DELETE FROM crm_customers WHERE id = %s", (customer_id,))
+            cur.execute(
+                "DELETE FROM crm_sessions WHERE token_hash = %s",
+                (hash_session_token(token),),
+            )
+
+
+def test_patch_deal_records_optional_note_in_customer_360() -> None:
+    """PATCH /api/v1/crm/deals/{id} із note оновлює угоду й пише в 360° Timeline."""
+    if not crm_db_ready():
+        pytest.skip("База crm_db (:5435) недоступна")
+
+    suffix = uuid.uuid4().hex[:8]
+    token, admin_headers = _login_default_admin()
+    customer_id: int | None = None
+
+    try:
+        st_c, c_res = asgi_request(
+            "POST",
+            "/api/v1/crm/customers",
+            headers=admin_headers,
+            payload={
+                "email": f"deal.note.{suffix}@corpusterrae.ua",
+                "full_name": f"Ігор Угода {suffix}",
+            },
+        )
+        assert st_c == 201, c_res
+        customer_id = int(c_res["customer"]["id"])
+
+        st_p, p_res = asgi_request(
+            "GET", "/api/v1/crm/pipelines", headers=admin_headers
+        )
+        assert st_p == 200
+        pipe = p_res["pipelines"][0]
+
+        st_d, d_res = asgi_request(
+            "POST",
+            "/api/v1/crm/deals",
+            headers=admin_headers,
+            payload={
+                "pipeline_id": pipe["id"],
+                "customer_id": customer_id,
+                "title": f"Капсула {suffix}",
+                "amount": "12000.00",
+                "priority": "normal",
+            },
+        )
+        assert st_d == 201, d_res
+        deal_id = int(d_res["deal"]["id"])
+
+        st_upd, upd_res = asgi_request(
+            "PATCH",
+            f"/api/v1/crm/deals/{deal_id}",
+            headers=admin_headers,
+            payload={
+                "title": f"Капсула VIP {suffix}",
+                "amount": "18500.00",
+                "priority": "urgent",
+                "note": "Узгодити примірку в ST-KYIV у п'ятницю",
+            },
+        )
+        assert st_upd == 200, upd_res
+        assert upd_res["deal"]["title"] == f"Капсула VIP {suffix}"
+        assert upd_res["deal"]["amount"] == 18500.0
+        assert upd_res["deal"]["priority"] == "urgent"
+
+        st_360, c360 = asgi_request(
+            "GET", f"/api/v1/crm/customers/{customer_id}", headers=admin_headers
+        )
+        assert st_360 == 200
+        assert any("ST-KYIV" in n["body"] for n in c360["notes"]), (
+            "Нотатка з PATCH deal має з'явитися у 360° нотатках"
+        )
+        assert any("ST-KYIV" in a["details"] for a in c360["activities"]), (
+            "Нотатка з PATCH deal має з'явитися у 360° Timeline"
+        )
+    finally:
+        with get_crm_connection() as conn, conn.transaction(), conn.cursor() as cur:
+            if customer_id is not None:
+                cur.execute("DELETE FROM crm_customers WHERE id = %s", (customer_id,))
+            cur.execute(
+                "DELETE FROM crm_sessions WHERE token_hash = %s",
+                (hash_session_token(token),),
+            )

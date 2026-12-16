@@ -260,6 +260,16 @@ def create_cold_customer(operator: dict, req: CustomerCreateRequest) -> dict:
                     raise CrmError("B2B-компанію не знайдено", 404)
 
             # 2. Створюємо холодний контакт із external_user_id = NULL
+            effective_segment = (
+                req.segment
+                if req.segment is not None
+                else ("vip" if req.tier == "vip" else "new")
+            )
+            effective_lifecycle = (
+                "vip"
+                if req.tier == "vip" and req.lifecycle_stage == "lead"
+                else req.lifecycle_stage
+            )
             cur.execute(
                 """
                 INSERT INTO crm_customers (
@@ -269,8 +279,7 @@ def create_cold_customer(operator: dict, req: CustomerCreateRequest) -> dict:
                     tier, segment
                 )
                 VALUES (
-                    NULL, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    CASE WHEN %s = 'vip' THEN 'vip' ELSE 'new' END
+                    NULL, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                 )
                 RETURNING id, external_user_id, company_id, owner_operator_id,
                           email, full_name, phone, city, lifecycle_stage,
@@ -286,11 +295,11 @@ def create_cold_customer(operator: dict, req: CustomerCreateRequest) -> dict:
                     req.full_name,
                     req.phone,
                     req.city.strip(),
-                    req.lifecycle_stage,
+                    effective_lifecycle,
                     req.lead_source,
                     req.preferred_channel,
                     req.tier,
-                    req.tier,
+                    effective_segment,
                 ),
             )
             r = require_row(cur.fetchone(), "create_cold_customer")

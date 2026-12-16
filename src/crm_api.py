@@ -56,6 +56,7 @@ from response_schemas import (
     OperatorLoginResponse,
     OperatorMeResponse,
     OperatorTicketReplyResponse,
+    OrderDetailResponse,
     OrdersBackfillSyncResponse,
     OrdersListResponse,
     OverviewResponse,
@@ -72,6 +73,7 @@ from schemas import (
     InternalTicketReplyRequest,
     OperatorLoginRequest,
     OrdersBackfillSyncRequest,
+    SupplyBackfillSyncRequest,
     TicketMessageCreateRequest,
     TicketUpdateRequest,
 )
@@ -189,6 +191,10 @@ async def crm_security_headers(request: Request, call_next):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    if crm_settings.app_env != "production" and (
+        request.url.path == "/" or request.url.path.startswith("/static/")
+    ):
+        response.headers["Cache-Control"] = "no-store, must-revalidate"
     if crm_settings.app_env == "production":
         response.headers.setdefault(
             "Strict-Transport-Security",
@@ -385,6 +391,18 @@ def orders_backfill_sync_route(
 
 
 @app.post(
+    "/api/v1/sync/supply",
+    tags=["service-to-service"],
+)
+def supply_backfill_sync_route(
+    body: SupplyBackfillSyncRequest,
+    _auth: ServiceAuth,
+) -> dict[str, Any]:
+    """Пакетно синхронізувати поставки та погрузки store_db у crm_supply_shipments."""
+    return service.sync_backfill_supply(body)
+
+
+@app.post(
     "/api/v1/internal/back-in-stock",
     status_code=201,
     response_model=InternalBackInStockSubscribeResponse,
@@ -507,6 +525,19 @@ def crm_orders_route(
     )
 
 
+@app.get(
+    "/api/v1/crm/orders/{store_order_id}",
+    response_model=OrderDetailResponse,
+    tags=["crm"],
+)
+def crm_order_detail_route(
+    store_order_id: Annotated[int, FastApiPath(gt=0)],
+    _operator: CurrentOperator,
+) -> dict[str, Any]:
+    """Повернути повну Read-Only картку одного замовлення за store_order_id."""
+    return service.get_crm_order_detail(store_order_id)
+
+
 @app.get("/api/v1/crm/customers", response_model=CustomersListResponse, tags=["crm"])
 def crm_customers_route(
     _operator: CurrentOperator,
@@ -598,8 +629,13 @@ def crm_ticket_reply_route(
     body: TicketMessageCreateRequest,
     operator: Annotated[dict, Depends(require_permission("can_manage_tickets"))],
 ) -> dict[str, Any]:
-    """Надіслати відповідь оператора клієнту в треді тікета."""
-    return service.add_operator_ticket_message(ticket_id, operator, body.body)
+    """Надіслати відповідь клієнту або зберегти внутрішню нотатку в треді тікета."""
+    return service.add_operator_ticket_message(
+        ticket_id,
+        operator,
+        body.body,
+        is_internal_note=body.is_internal_note,
+    )
 
 
 @app.get(
@@ -623,6 +659,40 @@ def crm_bis_route(
 def crm_communications_route(_operator: CurrentOperator) -> dict[str, Any]:
     """Повернути журнал надісланих повідомлень клієнтам."""
     return {"communications": service.list_communications_operator()}
+
+
+@app.get(
+    "/api/v1/crm/supply-shipments",
+    tags=["crm"],
+)
+def crm_supply_shipments_route(
+    _operator: CurrentOperator,
+    kind: str | None = None,
+    status: str | None = None,
+    q: str = "",
+    limit: Annotated[int, Query(ge=1, le=1000)] = 500,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> dict[str, Any]:
+    """Повернути Read-Only список поставок і погрузок для воронки CRM."""
+    return service.list_supply_shipments(
+        kind=kind,
+        status=status,
+        q=q,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.get(
+    "/api/v1/crm/supply-shipments/{shipment_id}",
+    tags=["crm"],
+)
+def crm_supply_shipment_detail_route(
+    shipment_id: Annotated[int, FastApiPath(gt=0)],
+    _operator: CurrentOperator,
+) -> dict[str, Any]:
+    """Повернути детальну картку однієї поставки або погрузки."""
+    return service.get_supply_shipment_detail(shipment_id)
 
 
 @app.get("/")
