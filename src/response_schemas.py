@@ -87,6 +87,17 @@ class EventIngestResponse(BaseModel):
     vip_deal_created: bool | None = None
 
 
+class OutboxDrainResponse(BaseModel):
+    """Підсумок одного батчу доставки crm_outbox_events (Vercel Cron / S2S)."""
+
+    ok: bool
+    claimed: int
+    published: int
+    failed: int
+    dead_lettered: int
+    last_error: str | None = None
+
+
 class BackfillSyncResponse(BaseModel):
     """Підсумок пакетної синхронізації клієнтів та LTV із store_db."""
 

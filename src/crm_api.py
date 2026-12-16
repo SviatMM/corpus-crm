@@ -10,15 +10,26 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import psycopg
-from fastapi import Cookie, Depends, FastAPI, Header, Query, Request, Response
+from fastapi import (
+    BackgroundTasks,
+    Cookie,
+    Depends,
+    FastAPI,
+    Header,
+    Query,
+    Request,
+    Response,
+)
 from fastapi import Path as FastApiPath
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
+import outbox_worker
 import service
 from auth_deps import (
     CRM_SESSION_COOKIE_NAME,
+    CronOrServiceAuth,
     CurrentOperator,
     ServiceAuth,
     extract_operator_token,
@@ -59,6 +70,7 @@ from response_schemas import (
     OrderDetailResponse,
     OrdersBackfillSyncResponse,
     OrdersListResponse,
+    OutboxDrainResponse,
     OverviewResponse,
     TicketMessageCreatedResponse,
     TicketsListResponse,
@@ -78,7 +90,7 @@ from schemas import (
     TicketUpdateRequest,
 )
 
-STATIC_DIR = Path(__file__).parent / "static"
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 _SAFE_REQUEST_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")
 http_logger = logging.getLogger("corpus_crm.http")
 
@@ -341,6 +353,7 @@ def logout_route(
 )
 async def ingest_event_route(
     request: Request,
+    background_tasks: BackgroundTasks,
     _auth: ServiceAuth,
     x_corpus_crm_timestamp: str = Header(default="", alias="X-Corpus-Crm-Timestamp"),
     x_corpus_crm_signature: str = Header(default="", alias="X-Corpus-Crm-Signature"),
@@ -362,7 +375,45 @@ async def ingest_event_route(
         raise service.CrmError("Некоректний JSON у тілі події", 400) from exc
 
     # 2. Виносимо синхронний PostgreSQL-запис у threadpool (без блокування Event Loop)
-    return await run_in_threadpool(service.ingest_outbox_event, payload)
+    result = await run_in_threadpool(service.ingest_outbox_event, payload)
+
+    # 3. У Vercel/serverless режимі плануємо неблокуючу фонову доставку outbox
+    if outbox_worker.should_inline_flush_outbox():
+        background_tasks.add_task(outbox_worker.flush_outbox_inline)
+    return result
+
+
+def _drain_outbox_batch(limit: int) -> dict[str, Any]:
+    """Виконати один обмежений 2-TX батч доставки подій із crm_outbox_events."""
+    # 1. Запускаємо безпечну 2-TX доставку вихідних вебхуків у CORPUS TERRAE
+    stats = outbox_worker.relay_once(limit=limit)
+    return {"ok": True, **stats}
+
+
+@app.get(
+    "/api/v1/internal/outbox/drain",
+    response_model=OutboxDrainResponse,
+    tags=["service-to-service"],
+)
+def internal_outbox_drain_get_route(
+    _auth: CronOrServiceAuth,
+    limit: Annotated[int, Query(ge=1, le=100)] = 25,
+) -> dict[str, Any]:
+    """Прогнати один батч crm_outbox_events за GET-запитом Vercel Cron."""
+    return _drain_outbox_batch(limit)
+
+
+@app.post(
+    "/api/v1/internal/outbox/drain",
+    response_model=OutboxDrainResponse,
+    tags=["service-to-service"],
+)
+def internal_outbox_drain_post_route(
+    _auth: CronOrServiceAuth,
+    limit: Annotated[int, Query(ge=1, le=100)] = 25,
+) -> dict[str, Any]:
+    """Прогнати один батч crm_outbox_events за POST-запитом S2S/оператора."""
+    return _drain_outbox_batch(limit)
 
 
 @app.post(
@@ -627,15 +678,22 @@ def crm_ticket_update_route(
 def crm_ticket_reply_route(
     ticket_id: Annotated[int, FastApiPath(gt=0)],
     body: TicketMessageCreateRequest,
+    background_tasks: BackgroundTasks,
     operator: Annotated[dict, Depends(require_permission("can_manage_tickets"))],
 ) -> dict[str, Any]:
     """Надіслати відповідь клієнту або зберегти внутрішню нотатку в треді тікета."""
-    return service.add_operator_ticket_message(
+    # 1. Зберігаємо повідомлення оператора в треді тікета та оновлюємо статус
+    result = service.add_operator_ticket_message(
         ticket_id,
         operator,
         body.body,
         is_internal_note=body.is_internal_note,
     )
+
+    # 2. У Vercel/serverless режимі доставляємо вихідні outbox-події для відповіді
+    if not body.is_internal_note and outbox_worker.should_inline_flush_outbox():
+        background_tasks.add_task(outbox_worker.flush_outbox_inline)
+    return result
 
 
 @app.get(

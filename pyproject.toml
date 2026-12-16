@@ -41,3 +41,6 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 pythonpath = ["src", "tests"]
 testpaths = ["tests"]
+
+[tool.vercel]
+entrypoint = "main:app"

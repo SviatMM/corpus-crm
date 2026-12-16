@@ -326,8 +326,8 @@ class _FallbackConnectionPool:
         """Ініціалізувати резервний пул з'єднань із обмеженням max_size."""
         # 1. Зберігаємо параметри підключення та межі пулу
         self._conninfo = conninfo
-        self._min_size = max(1, min_size)
-        self._max_size = max(self._min_size, max_size)
+        self._min_size = max(0, min_size)
+        self._max_size = max(1, self._min_size, max_size)
         self._timeout = max(0.5, float(timeout))
         self._kwargs = dict(kwargs or {})
 
@@ -418,14 +418,49 @@ class _FallbackConnectionPool:
                 conn.close()
 
 
-def _build_connect_kwargs() -> dict[str, Any]:
-    """Сформувати параметри psycopg.connect із dict_row і жорсткими таймаутами."""
-    # 1. Завжди примусово задаємо lock_timeout=5s, statement_timeout=15s і SQL-метрики
-    return {
+def _is_transaction_pooler(database_url: str | None = None) -> bool:
+    """Визначити, чи використовується Supavisor/PgBouncer Transaction Pooler."""
+    # 1. Явний прапорець DB_TRANSACTION_POOLER=1 завжди вмикає режим пулера
+    if os.getenv("DB_TRANSACTION_POOLER", "").strip() == "1":
+        return True
+
+    # 2. Автоматично визначаємо Supabase Supavisor за портом :6543 або хостом
+    target_url = (
+        crm_settings.database_url if database_url is None else database_url
+    ).lower()
+    return ":6543" in target_url or "pooler.supabase.com" in target_url
+
+
+def _build_connect_kwargs(database_url: str | None = None) -> dict[str, Any]:
+    """Сформувати параметри psycopg.connect для прямого Postgres або Supavisor."""
+    # 1. Базові параметри курсора з dict_row і ContextVar-метриками SQL
+    kwargs: dict[str, Any] = {
         "row_factory": dict_row,
-        "options": CRM_DB_OPTIONS,
         "cursor_factory": CrmTracingCursor,
     }
+
+    # 2. У Supavisor Transaction Mode вимикаємо prepared statements і startup -c options
+    if _is_transaction_pooler(database_url):
+        kwargs["prepare_threshold"] = None
+        return kwargs
+
+    # 3. Для прямого PostgreSQL / Docker задаємо жорсткі lock та statement timeouts
+    kwargs["options"] = CRM_DB_OPTIONS
+    return kwargs
+
+
+def _resolve_pool_bounds() -> tuple[int, int, float]:
+    """Визначити min_size, max_size і timeout пулу БД для Vercel або Docker."""
+    # 1. На Vercel Functions використовуємо лінивий мінімальний пул (0..4)
+    is_vercel = os.getenv("VERCEL", "").strip() == "1"
+    default_min = "0" if is_vercel else "2"
+    default_max = "4" if is_vercel else "10"
+
+    # 2. Дозволяємо перевизначення через env зі збереженням безпечних меж
+    min_size = max(0, int(os.getenv("CRM_DB_POOL_MIN", default_min)))
+    max_size = max(1, min_size, int(os.getenv("CRM_DB_POOL_MAX", default_max)))
+    timeout = max(1.0, float(os.getenv("CRM_DB_POOL_TIMEOUT", "10.0")))
+    return min_size, max_size, timeout
 
 
 def get_crm_pool() -> Any:
@@ -439,10 +474,8 @@ def get_crm_pool() -> Any:
             return _crm_pool
 
         # 1. Читаємо межі пулу з env та формуємо параметри підключення
-        min_size = max(1, int(os.getenv("CRM_DB_POOL_MIN", "2")))
-        max_size = max(min_size, int(os.getenv("CRM_DB_POOL_MAX", "10")))
-        timeout = max(1.0, float(os.getenv("CRM_DB_POOL_TIMEOUT", "10.0")))
-        connect_kwargs = _build_connect_kwargs()
+        min_size, max_size, timeout = _resolve_pool_bounds()
+        connect_kwargs = _build_connect_kwargs(crm_settings.database_url)
 
         # 2. Використовуємо psycopg_pool.ConnectionPool або резервний LifoQueue-пул
         if _PsycopgConnectionPool is not None:

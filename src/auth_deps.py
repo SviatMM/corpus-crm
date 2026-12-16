@@ -1,5 +1,6 @@
 """Спільні FastAPI-залежності автентифікації операторів, RBAC і S2S-ключів."""
 
+import os
 from collections.abc import Callable
 from typing import Annotated
 
@@ -18,6 +19,34 @@ def require_service_key(
     """Перевірити service-to-service API-ключ магазину в constant-time."""
     if not verify_service_key(x_corpus_crm_key, crm_settings.service_api_key):
         raise service.CrmError("Невірний або відсутній X-Corpus-Crm-Key", 401)
+
+
+def require_cron_or_service_auth(
+    authorization: str | None = Header(default=None),
+    x_corpus_crm_key: str = Header(default="", alias="X-Corpus-Crm-Key"),
+) -> None:
+    """Перевірити Bearer CRON_SECRET або X-Corpus-Crm-Key у constant-time."""
+    # 1. Дозволяємо авторизований S2S-виклик за X-Corpus-Crm-Key
+    if x_corpus_crm_key and verify_service_key(
+        x_corpus_crm_key, crm_settings.service_api_key
+    ):
+        return
+
+    # 2. Дозволяємо Vercel Cron із Authorization: Bearer <CRON_SECRET>
+    cron_secret = os.getenv("CRON_SECRET", "").strip()
+    if (
+        cron_secret
+        and authorization is not None
+        and authorization.startswith("Bearer ")
+    ):
+        bearer_token = authorization.removeprefix("Bearer ").strip()
+        if verify_service_key(bearer_token, cron_secret):
+            return
+
+    # 3. Fail-closed: без валідного ключа або CRON_SECRET завжди повертаємо 401
+    raise service.CrmError(
+        "Потрібен валідний Bearer CRON_SECRET або X-Corpus-Crm-Key", 401
+    )
 
 
 def extract_operator_token(
@@ -58,6 +87,7 @@ def get_current_operator(
 
 CurrentOperator = Annotated[dict, Depends(get_current_operator)]
 ServiceAuth = Annotated[None, Depends(require_service_key)]
+CronOrServiceAuth = Annotated[None, Depends(require_cron_or_service_auth)]
 
 
 def require_permission(flag_name: str) -> Callable[[dict], dict]:

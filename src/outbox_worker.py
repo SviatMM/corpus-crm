@@ -217,6 +217,24 @@ def relay_once(
     )
 
 
+def should_inline_flush_outbox() -> bool:
+    """Перевірити, чи активовано inline-доставку crm_outbox_events (Vercel/env)."""
+    return (
+        os.getenv("VERCEL", "").strip() == "1"
+        or os.getenv("OUTBOX_INLINE_FLUSH", "").strip() == "1"
+    )
+
+
+def flush_outbox_inline(limit: int = 20) -> dict[str, Any] | None:
+    """Безпечно прогнати обмежений батч crm_outbox_events у BackgroundTasks."""
+    # 1. Виконуємо 1 обмежений цикл 2-TX доставки без зриву основної HTTP-відповіді
+    try:
+        return relay_once(limit=limit)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[CRM-OUTBOX] Помилка inline-доставки фонової задачі: %s", exc)
+        return None
+
+
 def main() -> None:
     """Запустити безперервний цикл воркера crm_outbox_events із graceful shutdown."""
     # 1. Налаштовуємо логування та обробники SIGTERM/SIGINT для чистої зупинки
