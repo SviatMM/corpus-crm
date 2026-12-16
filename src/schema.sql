@@ -871,7 +871,7 @@ BEGIN
     IF EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'chk_crm_operators_role'
-          AND conrelid = 'public.crm_operators'::regclass
+          AND conrelid = 'crm_operators'::regclass
     ) THEN
         ALTER TABLE crm_operators DROP CONSTRAINT chk_crm_operators_role;
     END IF;
@@ -882,7 +882,7 @@ BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'fk_crm_operators_role'
-          AND conrelid = 'public.crm_operators'::regclass
+          AND conrelid = 'crm_operators'::regclass
     ) THEN
         ALTER TABLE crm_operators
             ADD CONSTRAINT fk_crm_operators_role
@@ -893,7 +893,7 @@ BEGIN
     IF EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'chk_crm_customers_ext_id'
-          AND conrelid = 'public.crm_customers'::regclass
+          AND conrelid = 'crm_customers'::regclass
     ) THEN
         ALTER TABLE crm_customers DROP CONSTRAINT chk_crm_customers_ext_id;
     END IF;
@@ -905,7 +905,7 @@ BEGIN
     IF EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'chk_crm_comm_channel'
-          AND conrelid = 'public.crm_communications'::regclass
+          AND conrelid = 'crm_communications'::regclass
     ) THEN
         ALTER TABLE crm_communications DROP CONSTRAINT chk_crm_comm_channel;
     END IF;
@@ -921,7 +921,7 @@ BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'chk_crm_operators_phone'
-          AND conrelid = 'public.crm_operators'::regclass
+          AND conrelid = 'crm_operators'::regclass
     ) THEN
         ALTER TABLE crm_operators
             ADD CONSTRAINT chk_crm_operators_phone
@@ -931,7 +931,7 @@ BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'chk_crm_operators_ext_uid'
-          AND conrelid = 'public.crm_operators'::regclass
+          AND conrelid = 'crm_operators'::regclass
     ) THEN
         ALTER TABLE crm_operators
             ADD CONSTRAINT chk_crm_operators_ext_uid
@@ -941,7 +941,7 @@ BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'chk_crm_operators_max_deals'
-          AND conrelid = 'public.crm_operators'::regclass
+          AND conrelid = 'crm_operators'::regclass
     ) THEN
         ALTER TABLE crm_operators
             ADD CONSTRAINT chk_crm_operators_max_deals
@@ -951,7 +951,7 @@ BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'chk_crm_operators_not_self'
-          AND conrelid = 'public.crm_operators'::regclass
+          AND conrelid = 'crm_operators'::regclass
     ) THEN
         ALTER TABLE crm_operators
             ADD CONSTRAINT chk_crm_operators_not_self
@@ -961,7 +961,7 @@ BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'chk_crm_operators_failed_logins'
-          AND conrelid = 'public.crm_operators'::regclass
+          AND conrelid = 'crm_operators'::regclass
     ) THEN
         ALTER TABLE crm_operators
             ADD CONSTRAINT chk_crm_operators_failed_logins
@@ -971,7 +971,7 @@ BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'chk_crm_sessions_ip'
-          AND conrelid = 'public.crm_sessions'::regclass
+          AND conrelid = 'crm_sessions'::regclass
     ) THEN
         ALTER TABLE crm_sessions
             ADD CONSTRAINT chk_crm_sessions_ip
@@ -981,7 +981,7 @@ BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'chk_crm_sessions_ua'
-          AND conrelid = 'public.crm_sessions'::regclass
+          AND conrelid = 'crm_sessions'::regclass
     ) THEN
         ALTER TABLE crm_sessions
             ADD CONSTRAINT chk_crm_sessions_ua
@@ -991,7 +991,7 @@ BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'chk_crm_customers_city'
-          AND conrelid = 'public.crm_customers'::regclass
+          AND conrelid = 'crm_customers'::regclass
     ) THEN
         ALTER TABLE crm_customers
             ADD CONSTRAINT chk_crm_customers_city
@@ -1001,7 +1001,7 @@ BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'chk_crm_customers_lifecycle'
-          AND conrelid = 'public.crm_customers'::regclass
+          AND conrelid = 'crm_customers'::regclass
     ) THEN
         ALTER TABLE crm_customers
             ADD CONSTRAINT chk_crm_customers_lifecycle
@@ -1015,7 +1015,7 @@ BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'chk_crm_customers_source'
-          AND conrelid = 'public.crm_customers'::regclass
+          AND conrelid = 'crm_customers'::regclass
     ) THEN
         ALTER TABLE crm_customers
             ADD CONSTRAINT chk_crm_customers_source
@@ -1029,7 +1029,7 @@ BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'chk_crm_customers_pref_ch'
-          AND conrelid = 'public.crm_customers'::regclass
+          AND conrelid = 'crm_customers'::regclass
     ) THEN
         ALTER TABLE crm_customers
             ADD CONSTRAINT chk_crm_customers_pref_ch
@@ -1052,11 +1052,11 @@ BEGIN
         FROM pg_class c
         JOIN pg_index i ON i.indexrelid = c.oid
         JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = 'public'
+        WHERE n.nspname = current_schema()
           AND c.relname = 'idx_crm_customers_email_lower'
           AND i.indisunique = FALSE
     ) THEN
-        DROP INDEX public.idx_crm_customers_email_lower;
+        EXECUTE format('DROP INDEX %I.idx_crm_customers_email_lower', current_schema());
     END IF;
 END
 $$;
